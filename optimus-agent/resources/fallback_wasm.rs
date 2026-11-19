@@ -16,13 +16,16 @@ pub extern "C" fn extract(ptr: *const u8, len: usize) -> *mut u8 {
     let mut date = String::from("Unknown");
     let mut total = String::from("Unknown");
 
-    if let Some(val) = find_right_of(&graph, "Invoice Number:") {
+    // `find_label_value` resolves both layouts: a standalone `Label:` line with a
+    // right-neighbour value AND an inline `Label: value` span. `find_right_of`
+    // only handled the former, so single-span invoices were missed entirely.
+    if let Some(val) = find_label_value(&graph, "Invoice Number:") {
         invoice_number = val;
     }
-    if let Some(val) = find_right_of(&graph, "Date:") {
+    if let Some(val) = find_label_value(&graph, "Date:") {
         date = val;
     }
-    if let Some(val) = find_right_of(&graph, "Total:") {
+    if let Some(val) = find_label_value(&graph, "Total:") {
         total = val;
     }
 

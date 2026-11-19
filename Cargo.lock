@@ -3933,6 +3933,9 @@ dependencies = [
 [[package]]
 name = "optimus-guest"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "optimus-router"
@@ -3957,6 +3960,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow",
+ "blake3",
  "optimus-agent",
  "optimus-core",
  "optimus-router",

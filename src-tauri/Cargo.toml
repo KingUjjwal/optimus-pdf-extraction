@@ -27,3 +27,14 @@ optimus-runtime = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+
+[features]
+# Production builds serve the frontend assets embedded from `frontendDist`
+# (`../dist`) over the custom `tauri://` protocol. When this feature is OFF,
+# `tauri/build.rs` computes `dev = !custom-protocol => true`, sets `cfg(dev)`,
+# and the window loads `build.devUrl` (http://localhost:5173) instead — which
+# fails with ERR_CONNECTION_REFUSED whenever the Vite dev server isn't running.
+# `tauri dev` leaves it off; `tauri build` (the CLI) turns it on. Any direct
+# `cargo build` that should yield a shippable binary must enable it explicitly
+# (see the `build-release` target in the Makefile).
+custom-protocol = ["tauri/custom-protocol"]

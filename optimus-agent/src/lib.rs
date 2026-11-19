@@ -17,8 +17,9 @@ pub use codegen::{
     generate_guest_rust_code, generate_guest_rust_code_offline, parse_schema_fields, SchemaField,
 };
 pub use compiler::{
-    compile_extraction_logic_sync, compile_extraction_logic_sync_with_flat_graph, LayoutManifest,
-    CACHE_VERSION,
+    compile_extraction_logic_sync, compile_extraction_logic_sync_with_config,
+    compile_extraction_logic_sync_with_flat_graph,
+    compile_extraction_logic_sync_with_flat_graph_and_config, LayoutManifest, CACHE_VERSION,
 };
 pub use config::{
     CacheConfig, CompilationConfig, CoreConfig, CostTracker, LlmConfig, OptimusConfig,

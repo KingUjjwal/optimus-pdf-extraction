@@ -6,3 +6,6 @@ edition.workspace = true
 [lib]
 name = "optimus_guest"
 crate-type = ["cdylib", "rlib"]
+
+[dev-dependencies]
+serde_json = { workspace = true }

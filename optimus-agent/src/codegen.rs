@@ -22,15 +22,24 @@ pub fn parse_schema_fields(schema: &str) -> Result<Vec<SchemaField>> {
         .ok_or_else(|| anyhow::anyhow!("Schema is not a JSON object"))?;
     let mut fields = Vec::new();
     for (key, val) in obj {
-        if let Some(cols) = val
-            .as_object()
-            .and_then(|o| o.get("columns"))
-            .and_then(|c| c.as_object())
-        {
-            let mut columns: Vec<(String, String)> = cols
-                .iter()
-                .map(|(label, k)| (label.clone(), k.as_str().unwrap_or(label).to_string()))
-                .collect();
+        let obj_val = val.as_object();
+        // An array field is signalled by `columns` OR an explicit `"type":
+        // "array"`. The latter previously fell through to the scalar branch, so
+        // an array without a `columns` map silently became a string field and
+        // the generated module dropped the table.
+        let is_array = obj_val.is_some_and(|o| {
+            o.contains_key("columns") || o.get("type").and_then(|t| t.as_str()) == Some("array")
+        });
+        if is_array {
+            let mut columns: Vec<(String, String)> = obj_val
+                .and_then(|o| o.get("columns"))
+                .and_then(|c| c.as_object())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|(label, k)| (label.clone(), k.as_str().unwrap_or(label).to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
             columns.sort_by(|a, b| a.0.cmp(&b.0));
             fields.push(SchemaField {
                 name: key.clone(),
@@ -64,12 +73,97 @@ fn build_label(name: &str) -> String {
         .join(" ")
 }
 
-fn build_array_block(field: &SchemaField) -> String {
-    let arr = &field.name;
+/// Rust keywords that cannot be used as a bare identifier.
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+    "where", "while", "async", "await", "box", "try", "abstract", "become", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield",
+];
+
+/// Maps an arbitrary schema key to a valid Rust identifier. Schema keys come from
+/// the LLM or the UI and may contain spaces, hyphens, quotes, parentheses, start
+/// with a digit, or be a Rust keyword — all of which would emit invalid Rust (or
+/// inject code) if used verbatim.
+fn sanitize_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 1);
+    for c in name.chars() {
+        out.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '_'
+        });
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    if out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    if RUST_KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+/// Identifiers the template itself binds. A schema key that sanitizes to one of
+/// these would shadow the parsed graph (or an internal accumulator) and make the
+/// generated module fail to compile, so they are never handed out to fields.
+const RESERVED_IDENTS: &[&str] = &[
+    "graph",
+    "graph_str",
+    "json_bytes",
+    "boxed",
+    "__labels",
+    "__values",
+];
+
+/// Allocates a unique Rust identifier for every schema field, in field order.
+///
+/// `sanitize_ident` lowercases, so distinct schema keys such as `"Total"` and
+/// `"total"` (or `"Line Items"` and `"line_items"`) sanitize to the same name.
+/// Emitting that name twice produced duplicate bindings / array constants and
+/// JSON keys that read the wrong variable. Collisions get a `_2`, `_3`, ...
+/// suffix; the emitted JSON keys remain the original schema names.
+fn allocate_field_idents(fields: &[SchemaField]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> =
+        RESERVED_IDENTS.iter().map(|s| (*s).to_string()).collect();
+    let mut idents = Vec::with_capacity(fields.len());
+    for field in fields {
+        let base = sanitize_ident(&field.name);
+        let mut candidate = base.clone();
+        let mut suffix = 2u32;
+        loop {
+            // Array fields derive sibling bindings from their identifier
+            // (`{id}_headers`, `{id}_cols`, `{id}_rows`, `{ID}_COLS`). Reserve
+            // them together with the identifier so another field literally named
+            // `foo_rows` cannot shadow the array `foo`'s accumulator.
+            let mut derived = vec![candidate.clone()];
+            if field.field_type == "array" {
+                derived.push(format!("{}_headers", candidate));
+                derived.push(format!("{}_cols", candidate));
+                derived.push(format!("{}_rows", candidate));
+                derived.push(format!("{}_COLS", candidate.to_uppercase()));
+            }
+            if derived.iter().all(|name| !used.contains(name)) {
+                used.extend(derived);
+                break;
+            }
+            candidate = format!("{}_{}", base, suffix);
+            suffix += 1;
+        }
+        idents.push(candidate);
+    }
+    idents
+}
+
+fn build_array_block(field: &SchemaField, ident: &str) -> String {
+    let arr = ident;
     let cols_list: Vec<String> = field
         .columns
         .iter()
-        .map(|(label, key)| format!("        (\"{}\", \"{}\"),", label, key))
+        .map(|(label, key)| format!("        ({:?}, {:?}),", label, key))
         .collect();
     format!(
         r#"    // -- array field: {arr} -------------------------------------------------
@@ -101,18 +195,27 @@ fn build_code_template(fields: &[SchemaField]) -> String {
     if fields.is_empty() {
         return HARDCODED_INVOICE_CODE.to_string();
     }
-    let scalar_fields: Vec<&SchemaField> =
-        fields.iter().filter(|f| f.field_type != "array").collect();
-    let array_fields: Vec<&SchemaField> =
-        fields.iter().filter(|f| f.field_type == "array").collect();
+    // Resolve each field's Rust identifier exactly once; every emitted binding
+    // (scalars, array state, array consts, JSON keys' values) uses this mapping.
+    let idents = allocate_field_idents(fields);
+    let scalar_fields: Vec<(usize, &SchemaField)> = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.field_type != "array")
+        .collect();
+    let array_fields: Vec<(usize, &SchemaField)> = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.field_type == "array")
+        .collect();
 
     // Resolve all scalar labels in one indexed pass (`find_label_values`)
     // instead of one O(N) scan per field.
     let mut vars = String::new();
-    for f in &scalar_fields {
+    for (idx, _) in &scalar_fields {
         vars.push_str(&format!(
             "    let mut {} = String::from(\"Unknown\");\n",
-            f.name
+            idents[*idx]
         ));
     }
 
@@ -120,33 +223,33 @@ fn build_code_template(fields: &[SchemaField]) -> String {
     if !scalar_fields.is_empty() {
         let labels: Vec<String> = scalar_fields
             .iter()
-            .map(|f| format!("\"{}:\"", build_label(&f.name)))
+            .map(|(_, f)| format!("{:?}", format!("{}:", build_label(&f.name))))
             .collect();
         if_chain.push_str(&format!("    let __labels = [{}];\n", labels.join(", ")));
         if_chain.push_str("    let mut __values = find_label_values(&graph, &__labels);\n");
-        for (i, f) in scalar_fields.iter().enumerate() {
+        for (i, (idx, _)) in scalar_fields.iter().enumerate() {
             if_chain.push_str(&format!(
                 "    if let Some(val) = __values[{i}].take() {{\n        {} = val;\n    }}\n",
-                f.name
+                idents[*idx]
             ));
         }
     }
 
     let mut array_blocks = String::new();
-    for f in &array_fields {
-        array_blocks.push_str(&build_array_block(f));
+    for (idx, f) in &array_fields {
+        array_blocks.push_str(&build_array_block(f, &idents[*idx]));
     }
     let mut emit_fields = String::new();
-    for f in &scalar_fields {
+    for (idx, f) in &scalar_fields {
         emit_fields.push_str(&format!(
-            "        (\"{}\", JsonValue::Str({})),\n",
-            f.name, f.name
+            "        ({:?}, JsonValue::Str({})),\n",
+            f.name, idents[*idx]
         ));
     }
-    for f in &array_fields {
+    for (idx, f) in &array_fields {
         emit_fields.push_str(&format!(
-            "        (\"{}\", JsonValue::Array({}_rows)),\n",
-            f.name, f.name
+            "        ({:?}, JsonValue::Array({}_rows)),\n",
+            f.name, idents[*idx]
         ));
     }
 
@@ -188,11 +291,16 @@ const HARDCODED_INVOICE_CODE: &str = include_str!("../resources/fallback_wasm.rs
 #[tracing::instrument(skip_all)]
 pub fn generate_guest_rust_code_offline(schema: &str) -> String {
     let fields = parse_schema_fields(schema).unwrap_or_default();
-    if fields.iter().all(|f| f.field_type != "array")
+    // Only take the hardcoded invoice shortcut when the schema is *exactly* the
+    // three fields the module extracts. Using it whenever those fields are
+    // merely present silently dropped every extra field (the module never emits
+    // them) and made validation fail with no LLM available to fix it.
+    let is_exact_invoice_schema = fields.len() == 3
+        && fields.iter().all(|f| f.field_type != "array")
         && fields.iter().any(|f| f.name == "invoice_number")
         && fields.iter().any(|f| f.name == "date")
-        && fields.iter().any(|f| f.name == "total")
-    {
+        && fields.iter().any(|f| f.name == "total");
+    if is_exact_invoice_schema {
         return HARDCODED_INVOICE_CODE.to_string();
     }
     build_code_template(&fields)
@@ -367,5 +475,122 @@ mod tests {
     fn test_offline_codegen_always_contains_extract() {
         let code = generate_guest_rust_code_offline(r#"{"client_name":"string","total":"string"}"#);
         assert!(code.contains("fn extract"));
+    }
+
+    #[test]
+    fn test_sanitize_ident_handles_hostile_names() {
+        assert_eq!(sanitize_ident("line items"), "line_items");
+        assert_eq!(sanitize_ident("total ($)"), "total____");
+        assert_eq!(sanitize_ident("1st"), "_1st");
+        assert_eq!(sanitize_ident("type"), "type_");
+        assert_eq!(sanitize_ident(""), "_");
+        assert_eq!(sanitize_ident("total\"x"), "total_x");
+        // The generated module must not contain a hostile identifier verbatim.
+        let fields = vec![SchemaField {
+            name: "line items".into(),
+            field_type: "string".into(),
+            columns: Vec::new(),
+        }];
+        let code = build_code_template(&fields);
+        assert!(code.contains("line_items"));
+        assert!(!code.contains("let mut line items"));
+        assert!(code.contains("\"line items\""));
+    }
+
+    #[test]
+    fn test_parse_array_without_columns_is_array() {
+        let fields = parse_schema_fields(r#"{"transactions":{"type":"array"}}"#).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field_type, "array");
+        assert!(fields[0].columns.is_empty());
+    }
+
+    #[test]
+    fn test_case_colliding_scalars_get_distinct_idents() {
+        // "Total" and "total" both sanitize to `total`; the old code emitted two
+        // `let mut total` bindings and both JSON keys read the same value.
+        let fields = parse_schema_fields(r#"{"Total":"string","total":"string"}"#).unwrap();
+        let code = build_code_template(&fields);
+
+        assert_eq!(code.matches("let mut total =").count(), 1);
+        assert_eq!(code.matches("let mut total_2 =").count(), 1);
+        // The emitted JSON keys keep the original schema spelling.
+        assert!(code.contains("\"Total\""));
+        assert!(code.contains("\"total\""));
+    }
+
+    #[test]
+    fn test_case_colliding_array_fields_get_distinct_idents() {
+        let schema = r#"{
+            "Line Items": {"type":"array","columns":{"Date":"date"}},
+            "line_items": {"type":"array","columns":{"Date":"date"}}
+        }"#;
+        let fields = parse_schema_fields(schema).unwrap();
+        let code = build_code_template(&fields);
+
+        assert!(code.contains("LINE_ITEMS_COLS"));
+        assert!(code.contains("LINE_ITEMS_2_COLS"));
+        assert!(code.contains("let mut line_items_rows"));
+        assert!(code.contains("let mut line_items_2_rows"));
+        assert!(code.contains("\"Line Items\""));
+        assert!(code.contains("\"line_items\""));
+    }
+
+    #[test]
+    fn test_array_derived_bindings_do_not_collide_with_other_fields() {
+        // Array `foo` derives `foo_rows`; a scalar literally named `foo_rows`
+        // must not reuse that binding.
+        let schema = r#"{
+            "foo": {"type":"array","columns":{"Date":"date"}},
+            "foo_rows": "string"
+        }"#;
+        let fields = parse_schema_fields(schema).unwrap();
+        let code = build_code_template(&fields);
+
+        assert_eq!(code.matches("let mut foo_rows: Vec").count(), 1);
+        assert_eq!(code.matches("let mut foo_rows_2 =").count(), 1);
+        assert!(code.contains("\"foo_rows\""));
+        assert!(code.contains("JsonValue::Array(foo_rows)"));
+        assert!(code.contains("JsonValue::Str(foo_rows_2)"));
+    }
+
+    #[test]
+    fn test_keyword_scalar_ident_stays_valid() {
+        let fields = parse_schema_fields(r#"{"type":"string"}"#).unwrap();
+        let code = build_code_template(&fields);
+
+        assert!(code.contains("let mut type_ ="));
+        assert!(!code.contains("let mut type ="));
+        assert!(code.contains("\"type\""));
+    }
+
+    #[test]
+    fn test_fallback_resolves_inline_invoice_spans() {
+        // Inline spans ("Invoice Number: INV-001") are only resolved by
+        // find_label_value; find_right_of requires a separate neighbour span.
+        assert!(HARDCODED_INVOICE_CODE.contains("find_label_value(&graph, \"Invoice Number:\")"));
+        assert!(HARDCODED_INVOICE_CODE.contains("find_label_value(&graph, \"Date:\")"));
+        assert!(HARDCODED_INVOICE_CODE.contains("find_label_value(&graph, \"Total:\")"));
+        assert!(!HARDCODED_INVOICE_CODE.contains("find_right_of(&graph"));
+    }
+
+    #[test]
+    fn test_hardcoded_fallback_only_for_exact_invoice_schema() {
+        // Extra fields must not be silently dropped by the hardcoded module.
+        let schema =
+            r#"{"invoice_number":"string","date":"string","total":"string","vendor":"string"}"#;
+        let code = generate_guest_rust_code_offline(schema);
+        // The generic template resolves labels in one indexed pass; the
+        // hardcoded fallback resolves them individually.
+        assert!(code.contains("find_label_values"));
+        assert!(code.contains("\"vendor\""));
+        assert!(code.contains("emit_json_typed"));
+
+        // The exact three-field schema still takes the fast path.
+        let exact = generate_guest_rust_code_offline(
+            r#"{"invoice_number":"string","date":"string","total":"string"}"#,
+        );
+        assert!(exact.contains("find_label_value"));
+        assert!(!exact.contains("find_label_values"));
     }
 }

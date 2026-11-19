@@ -4,7 +4,10 @@ use std::path::{Component, Path, PathBuf};
 /// Validate before using one in filesystem paths — an unvalidated ID allows
 /// path traversal (`..\\..\\evil`) via `cache_dir.join(format!("temp_{}.rs", id))`.
 pub fn is_valid_layout_id(id: &str) -> bool {
-    id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())
+    // Single source of truth (shared with the CLI + router). Enforces the
+    // canonical 64 *lowercase* hex form so path lookups stay consistent on
+    // case-sensitive filesystems.
+    optimus_router::is_valid_layout_id(id)
 }
 
 /// Rejects cache directories that contain parent-directory components or are
@@ -38,6 +41,8 @@ mod tests {
         assert!(!is_valid_layout_id(&"g".repeat(64)));
         assert!(!is_valid_layout_id("../etc/passwd"));
         assert!(!is_valid_layout_id(&format!("{}..", "a".repeat(62))));
+        // Uppercase hex is not the canonical form and must be rejected.
+        assert!(!is_valid_layout_id(&"A".repeat(64)));
     }
 
     #[test]

@@ -101,6 +101,15 @@ impl LlmCallHistory {
         history
     }
 
+    /// Locks the in-memory history, recovering from a poisoned mutex. A panic
+    /// anywhere while the lock was held must not turn every later LLM call into
+    /// a panic — the recorded data is still structurally valid.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, VecDeque<LlmCallRecord>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn load_from_disk(&self, path: &Path) {
         if !path.exists() {
             return;
@@ -109,13 +118,35 @@ impl LlmCallHistory {
             Ok(c) => c,
             Err(_) => return,
         };
-        let mut inner = self.inner.lock().unwrap();
-        for line in content.lines() {
-            if let Ok(record) = serde_json::from_str::<LlmCallRecord>(line) {
-                inner.push_back(record);
-                if inner.len() > self.max_entries {
-                    inner.pop_front();
+        let line_count = content.lines().count();
+        let retained: Vec<LlmCallRecord> = {
+            let mut inner = self.lock_inner();
+            for line in content.lines() {
+                if let Ok(record) = serde_json::from_str::<LlmCallRecord>(line) {
+                    inner.push_back(record);
+                    if inner.len() > self.max_entries {
+                        inner.pop_front();
+                    }
                 }
+            }
+            // The on-disk log was previously never compacted, so it grew without
+            // bound even though memory is capped. If it is oversized, rewrite it
+            // to exactly the records still retained.
+            if line_count > self.max_entries {
+                inner.iter().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        if line_count > self.max_entries {
+            let compacted: String = retained
+                .iter()
+                .filter_map(|r| serde_json::to_string(r).ok())
+                .map(|line| line + "\n")
+                .collect();
+            if let Err(e) = std::fs::write(path, compacted) {
+                tracing::warn!("Failed to compact LLM history {:?}: {}", path, e);
             }
         }
     }
@@ -123,7 +154,7 @@ impl LlmCallHistory {
     #[tracing::instrument(skip_all)]
     pub fn push(&self, record: LlmCallRecord) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             inner.push_back(record.clone());
             while inner.len() > self.max_entries {
                 inner.pop_front();
@@ -145,24 +176,32 @@ impl LlmCallHistory {
 
     #[tracing::instrument(skip_all)]
     pub fn recent(&self, n: usize) -> Vec<LlmCallRecord> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         inner.iter().rev().take(n).cloned().collect()
     }
 
     #[tracing::instrument(skip_all)]
     pub fn aggregate(&self) -> LlmAggregateStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         let total_calls = inner.len() as u64;
         let successful_calls = inner.iter().filter(|r| r.success).count() as u64;
         let failed_calls = total_calls - successful_calls;
-        let total_input_tokens = inner.iter().map(|r| r.token_usage.input_tokens).sum();
-        let total_output_tokens = inner.iter().map(|r| r.token_usage.output_tokens).sum();
-        let total_cost_cents = inner
+        // Saturating accumulation: a long history must not overflow (a debug
+        // panic / release wrap on u32 cost or usize tokens).
+        let total_input_tokens = inner.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(r.token_usage.input_tokens)
+        });
+        let total_output_tokens = inner.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(r.token_usage.output_tokens)
+        });
+        let total_cost_cents = inner.iter().fold(0u32, |acc, r| {
+            acc.saturating_add(r.token_usage.estimated_cost_cents)
+        });
+        let total_latency_ms = inner
             .iter()
-            .map(|r| r.token_usage.estimated_cost_cents)
-            .sum();
+            .fold(0u64, |acc, r| acc.saturating_add(r.latency_ms));
         let avg_latency_ms = if total_calls > 0 {
-            inner.iter().map(|r| r.latency_ms).sum::<u64>() as f64 / total_calls as f64
+            total_latency_ms as f64 / total_calls as f64
         } else {
             0.0
         };
@@ -272,4 +311,81 @@ pub async fn record_llm_call(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(cost_cents: u32) -> LlmCallRecord {
+        LlmCallRecord {
+            call_type: LlmCallType::SchemaDiscovery,
+            model: "test-model".into(),
+            system_chars: 1,
+            user_chars: 1,
+            response_chars: 1,
+            latency_ms: 10,
+            token_usage: TokenUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                estimated_cost_cents: cost_cents,
+            },
+            success: true,
+            error_kind: None,
+            error_message: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn poisoned_lock_is_recovered() {
+        let history = LlmCallHistory::new(8);
+        let inner = history.inner.clone();
+        // Panic while holding the mutex, poisoning it.
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("poison the history lock");
+        })
+        .join();
+
+        // All public entry points must recover instead of panicking.
+        history.push(sample_record(1));
+        assert_eq!(history.recent(5).len(), 1);
+        assert_eq!(history.aggregate().total_calls, 1);
+    }
+
+    #[test]
+    fn aggregate_saturates_totals() {
+        let history = LlmCallHistory::new(8);
+        let mut record = sample_record(0);
+        record.token_usage = TokenUsage {
+            input_tokens: usize::MAX,
+            output_tokens: usize::MAX,
+            estimated_cost_cents: u32::MAX,
+        };
+        history.push(record.clone());
+        history.push(record);
+
+        let agg = history.aggregate();
+        assert_eq!(agg.total_input_tokens, usize::MAX);
+        assert_eq!(agg.total_output_tokens, usize::MAX);
+        assert_eq!(agg.total_cost_cents, u32::MAX);
+    }
+
+    #[test]
+    fn load_from_disk_compacts_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm_history.jsonl");
+        let lines: Vec<String> = (0..5)
+            .map(|i| serde_json::to_string(&sample_record(i)).unwrap())
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let history = LlmCallHistory::with_persistence(2, &path);
+        assert_eq!(history.recent(10).len(), 2);
+        // The file is rewritten to exactly the retained (last two) records.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk.lines().count(), 2);
+        assert_eq!(history.aggregate().total_cost_cents, 3 + 4);
+    }
 }

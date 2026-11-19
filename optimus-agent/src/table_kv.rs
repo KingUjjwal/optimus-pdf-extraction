@@ -6,6 +6,10 @@
 //! without an LLM, giving schema inference a strong prior and the offline
 //! codegen path a deterministic fallback. Adapted from firecrawl/pdf-inspector
 //! `try_build_key_value_table_from_rows`.
+//!
+//! The wide-gap layout requires EXACTLY two spans per row (one label + one
+//! value). Rows of three or more spans are table/line-item rows ("Widget  2
+//! 5.00  10.00"), whose widest gap is not a label/value boundary.
 
 use crate::geometry::group_rows;
 use optimus_core::TextSpan;
@@ -21,7 +25,8 @@ pub struct KvField {
 ///
 /// Two layouts are recognized per visual row:
 /// - a single span containing a colon: `"Invoice Number: INV-001"`
-/// - two (or more) spans separated by a wide x-gap: `Invoice Number` + `INV-001`
+/// - exactly two spans (one label + one value) separated by a wide x-gap:
+///   `Invoice Number` + `INV-001`
 ///
 /// Guards keep prose and transaction-table rows out: labels are short,
 /// alpha-containing, and deduplicated; values are non-empty.
@@ -39,7 +44,13 @@ pub fn detect_key_value_pairs(spans: &[TextSpan]) -> Vec<KvField> {
             continue;
         }
 
-        // Multi-span row: find the widest gap between consecutive spans.
+        // Multi-span row: only a true two-span label/value row qualifies. A
+        // 3–5 column line-item/transaction row ("Widget 2 5.00 10.00") also has
+        // wide gaps, and the old code turned its widest gap into a bogus field.
+        if row.len() != 2 {
+            continue;
+        }
+
         let mut sorted = row.clone();
         sorted.sort_by(|a, b| a.x0.total_cmp(&b.x0));
 
@@ -60,6 +71,11 @@ pub fn detect_key_value_pairs(spans: &[TextSpan]) -> Vec<KvField> {
         let label = join_spans(&sorted[..=split_idx]);
         let label = label.trim_end_matches(':').trim().to_string();
         let value = join_spans(&sorted[split_idx + 1..]);
+        // Same guards as the inline path: an ordinary table row must not become
+        // a field just because it has a wide gap.
+        if !is_valid_label(&label) || value.trim().is_empty() {
+            continue;
+        }
         // TOC guard: a wide-gap row whose right side is a bare page number
         // ("Introduction ..... 5") is a table-of-contents entry, not a field.
         if is_toc_entry(&label, &value) {
@@ -72,14 +88,24 @@ pub fn detect_key_value_pairs(spans: &[TextSpan]) -> Vec<KvField> {
 }
 
 /// True when a wide-gap pair is a table-of-contents entry rather than a real
-/// field: the value is a bare page number (1-4 digits) and the label carries
+/// field: the value is a bare page number (1-3 digits) and the label carries
 /// no colon signal (TOC entries read "Introduction ..... 5").
+///
+/// Page numbers are capped at 3 digits so 4-digit numeric *fields* such as
+/// `Year  2026` are not misclassified as TOC entries.
 pub fn is_toc_entry(label: &str, value: &str) -> bool {
     let value_trimmed = value.trim();
     let is_page_number = !value_trimmed.is_empty()
         && value_trimmed.chars().all(|c| c.is_ascii_digit())
-        && value_trimmed.len() <= 4;
+        && value_trimmed.len() <= 3;
     is_page_number && !label.trim_end().ends_with(':')
+}
+
+/// A plausible field label: short, non-empty, and alpha-containing. Shared by
+/// the inline-colon and wide-gap layouts so both apply identical guards.
+fn is_valid_label(label: &str) -> bool {
+    let l = label.trim();
+    !l.is_empty() && l.len() <= 40 && l.chars().any(|c| c.is_alphabetic())
 }
 
 /// Split a single `Label: value` span at the first colon.
@@ -87,11 +113,7 @@ fn split_inline_colon(text: &str) -> Option<KvField> {
     let idx = text.find(':')?;
     let label = text[..idx].trim();
     let value = text[idx + 1..].trim();
-    if label.is_empty()
-        || label.len() > 40
-        || !label.chars().any(|c| c.is_alphabetic())
-        || value.is_empty()
-    {
+    if !is_valid_label(label) || value.is_empty() {
         return None;
     }
     Some(KvField {
@@ -170,6 +192,31 @@ mod tests {
     }
 
     #[test]
+    fn line_item_row_is_not_a_key_value_pair() {
+        // A 4-column line-item row has wide gaps too, but is not a field.
+        let spans = vec![
+            span("Widget", 0.0, 0.0),
+            span("2", 120.0, 0.0),
+            span("5.00", 200.0, 0.0),
+            span("10.00", 280.0, 0.0),
+        ];
+        let pairs = detect_key_value_pairs(&spans);
+        assert!(
+            pairs.is_empty(),
+            "line-item row became a KV field: {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn two_span_row_still_detected_after_line_item_guard() {
+        let spans = vec![span("Total:", 0.0, 0.0), span("$500.50", 200.0, 0.0)];
+        let pairs = detect_key_value_pairs(&spans);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].label, "Total");
+        assert_eq!(pairs[0].value, "$500.50");
+    }
+
+    #[test]
     fn narrow_gap_is_not_a_split() {
         // Two spans close together (e.g. a wrapped phrase) must not split.
         let spans = vec![span("Same", 0.0, 0.0), span("Phrase", 25.0, 0.0)];
@@ -225,5 +272,16 @@ mod tests {
         assert!(is_toc_entry("Chapter 2", "12"));
         assert!(!is_toc_entry("Total:", "500")); // colon label keeps it
         assert!(!is_toc_entry("Date", "2026-05-23"));
+        assert!(!is_toc_entry("Year", "2026")); // 4-digit field, not a page
+    }
+
+    #[test]
+    fn wide_gap_long_or_digit_label_rejected() {
+        let long = "a".repeat(60);
+        let spans = vec![span(&long, 0.0, 0.0), span("value", 400.0, 0.0)];
+        assert!(detect_key_value_pairs(&spans).is_empty());
+
+        let spans = vec![span("12345", 0.0, 0.0), span("value", 200.0, 0.0)];
+        assert!(detect_key_value_pairs(&spans).is_empty());
     }
 }

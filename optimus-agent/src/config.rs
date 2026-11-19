@@ -112,9 +112,11 @@ pub struct TokenUsage {
 impl TokenUsage {
     #[tracing::instrument(skip_all)]
     pub fn add(&mut self, other: &TokenUsage) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.estimated_cost_cents += other.estimated_cost_cents;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.estimated_cost_cents = self
+            .estimated_cost_cents
+            .saturating_add(other.estimated_cost_cents);
     }
 }
 
@@ -142,7 +144,7 @@ impl CostTracker {
             .get(layout_id)
             .map(|u| u.estimated_cost_cents)
             .unwrap_or(0);
-        current + additional.estimated_cost_cents > max_cents
+        current.saturating_add(additional.estimated_cost_cents) > max_cents
     }
 }
 

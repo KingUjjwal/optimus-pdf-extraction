@@ -22,10 +22,11 @@ pub async fn discover_schema_llm(
     let system = templates::SCHEMA_DISCOVERY_SYSTEM;
     // Compact the grid (collapse dot-leader runs) to cut LLM token spend.
     let compact_grid = optimus_core::compact_grid(ascii_grid);
-    let user = if let Some(prompt) = custom_prompt {
+    let user = if let Some(prompt) = custom_prompt.filter(|p| !p.trim().is_empty()) {
         format!(
-            "{}\n\n{}",
-            prompt,
+            "User instructions (follow these over the default behaviour, e.g. when the \
+             document is a repeated table, emit an array field for its rows):\n{}\n\n{}",
+            prompt.trim(),
             templates::schema_discovery_user(&compact_grid)
         )
     } else {
@@ -55,6 +56,10 @@ pub async fn discover_schema_llm(
             cleaned
         )
     })?;
+    // Loose array shapes (`{"field": ["Date", "Amount"]}` or `{"field": "array"}`)
+    // are normalized to the canonical `{"type":"array","columns":{...}}` form so
+    // the codegen stage recognizes them as arrays instead of scalar fields.
+    let parsed = normalize_schema_arrays(parsed);
 
     if parsed.as_object().is_none_or(|o| o.is_empty()) {
         return Err(anyhow!(
@@ -64,6 +69,47 @@ pub async fn discover_schema_llm(
     }
 
     Ok((parsed.to_string(), usage))
+}
+
+/// Normalizes the several shapes an LLM may use for a repeated/table field into
+/// the canonical `{"type": "array", "columns": {"<label>": "<key>"}}` object
+/// that `parse_schema_fields` and the codegen expect.
+///
+/// Handles:
+/// - `{"field": ["Date", "Amount"]}` → array with derived snake_case keys.
+/// - `{"field": "array"}` → array with no columns (codegen falls back to the
+///   deterministically detected transaction columns).
+/// - `{"field": {"type": "array", ...}}` → left untouched.
+fn normalize_schema_arrays(parsed: serde_json::Value) -> serde_json::Value {
+    let Some(obj) = parsed.as_object() else {
+        return parsed;
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (key, val) in obj {
+        let normalized = match val {
+            serde_json::Value::Array(items) if items.iter().all(|i| i.is_string()) => {
+                let columns: serde_json::Map<String, serde_json::Value> = items
+                    .iter()
+                    .filter_map(|i| i.as_str())
+                    .filter(|label| !label.trim().is_empty())
+                    .map(|label| {
+                        let label = label.trim();
+                        (
+                            label.to_string(),
+                            serde_json::Value::String(header_key(label)),
+                        )
+                    })
+                    .collect();
+                serde_json::json!({ "type": "array", "columns": columns })
+            }
+            serde_json::Value::String(t) if t.eq_ignore_ascii_case("array") => {
+                serde_json::json!({ "type": "array", "columns": {} })
+            }
+            other => other.clone(),
+        };
+        out.insert(key.clone(), normalized);
+    }
+    serde_json::Value::Object(out)
 }
 
 #[tracing::instrument(skip_all)]
@@ -109,6 +155,16 @@ pub fn infer_schema_with_features(
         };
         let label = text[..colon_idx].trim();
         if label.is_empty() || label.len() > 40 || !label.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
+        // A label whose first token is a date (e.g. "01Nov2023 Purchasense:")
+        // is a transaction line, not a document field — those are handled by the
+        // transaction-column detector / array field.
+        if label
+            .split_whitespace()
+            .next()
+            .is_some_and(crate::geometry::looks_like_date)
+        {
             continue;
         }
         // Font-aware prose filter: long text at the most-common body size
@@ -511,6 +567,140 @@ mod tests {
         assert_eq!(obj["invoice_number"], "string");
         assert_eq!(obj["date"], "date");
         assert_eq!(obj["total"], "number");
+    }
+
+    #[test]
+    fn test_normalize_schema_arrays() {
+        // `{"field": "array"}` → canonical array object.
+        let v = normalize_schema_arrays(serde_json::json!({"transactions": "array"}));
+        assert_eq!(v["transactions"]["type"], "array");
+        assert!(v["transactions"]["columns"].as_object().unwrap().is_empty());
+
+        // `{"field": ["Date","Amount"]}` → array with derived keys.
+        let v = normalize_schema_arrays(serde_json::json!({"txns": ["Date", "Amount"]}));
+        assert_eq!(v["txns"]["type"], "array");
+        assert_eq!(v["txns"]["columns"]["Date"], "date");
+        assert_eq!(v["txns"]["columns"]["Amount"], "amount");
+
+        // Canonical arrays and scalars are preserved.
+        let v = normalize_schema_arrays(serde_json::json!({
+            "account": "string",
+            "transactions": {"type": "array", "columns": {"Date": "date"}}
+        }));
+        assert_eq!(v["account"], "string");
+        assert_eq!(v["transactions"]["columns"]["Date"], "date");
+    }
+
+    #[test]
+    fn test_infer_schema_skips_transaction_date_labels() {
+        // Rows starting with a date ("01Nov2023 Purchasense:") are table rows,
+        // not document fields; they must not become scalar schema keys.
+        fn s(text: &str) -> TextSpan {
+            TextSpan {
+                text: text.into(),
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 10.0,
+                page: Some(1),
+                font_size: 10.0,
+                is_bold: false,
+                is_italic: false,
+            }
+        }
+        let spans = vec![
+            s("01Nov2023 Purchasense: 1234.00"),
+            s("Account Number: ABC123"),
+        ];
+        let schema = infer_schema(&spans);
+        let parsed: serde_json::Value = serde_json::from_str(&schema).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert!(obj.contains_key("account_number"), "schema: {schema}");
+        assert!(
+            !obj.keys().any(|k| k.contains("purchasense")),
+            "transaction row leaked into schema: {schema}"
+        );
+    }
+
+    #[test]
+    fn test_detect_transactions_columns_compact_dates() {
+        // Compact `DDMMMYYYY` dates (no dashes) anchor transaction rows too.
+        let mut spans = vec![
+            TextSpan {
+                text: "Date".into(),
+                x0: 28.0,
+                y0: 500.0,
+                x1: 65.0,
+                y1: 509.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            },
+            TextSpan {
+                text: "Transaction".into(),
+                x0: 74.0,
+                y0: 500.0,
+                x1: 300.0,
+                y1: 509.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            },
+            TextSpan {
+                text: "Amount".into(),
+                x0: 340.0,
+                y0: 500.0,
+                x1: 372.0,
+                y1: 509.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            },
+        ];
+        for (i, y) in [480.0, 470.0, 460.0].iter().enumerate() {
+            let date = format!("0{}Nov202{}", i + 1, 3 - i);
+            spans.push(TextSpan {
+                text: date,
+                x0: 28.0,
+                y0: *y,
+                x1: 65.0,
+                y1: y + 9.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            });
+            spans.push(TextSpan {
+                text: "SIP Purchase".into(),
+                x0: 74.0,
+                y0: *y,
+                x1: 300.0,
+                y1: y + 9.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            });
+            spans.push(TextSpan {
+                text: "7,999.60".into(),
+                x0: 340.0,
+                y0: *y,
+                x1: 372.0,
+                y1: y + 9.0,
+                page: None,
+                font_size: 0.0,
+                is_bold: false,
+                is_italic: false,
+            });
+        }
+
+        let cols = detect_transactions_columns(&spans);
+        assert!(cols.iter().any(|(l, k)| l == "Date" && k == "date"));
+        assert!(cols.iter().any(|(_, k)| k == "amount"));
+        assert!(cols.len() >= 3, "detected: {cols:?}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "fields": ["invoice_number", "date", "total", "bill_to", "description", "serverless_compute", "cloud_database_hosting"],
+  "fields": ["invoice_number", "date", "total", "bill_to"],
   "kv": [
     ["Invoice Number", "INV-2026-001"],
     ["Date", "2026-05-23"],

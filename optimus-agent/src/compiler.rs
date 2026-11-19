@@ -41,6 +41,59 @@ fn cargo_wasm_build(temp_crate_dir: &Path, wasm_target_dir: &Path) -> Command {
     cmd
 }
 
+/// Unique-per-layout Cargo package name. Every layout shares one
+/// `CARGO_TARGET_DIR`, so a fixed package name (`temp_wasm_module`) let one
+/// layout's build overwrite another's `*.wasm` before it was read — a silent
+/// cross-layout artifact race. Namespacing the package namespaces the artifact.
+fn temp_crate_name(layout_id: &str) -> String {
+    let mut name = String::with_capacity(6 + layout_id.len());
+    name.push_str("optw_");
+    for c in layout_id.chars() {
+        name.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '_'
+        });
+    }
+    name
+}
+
+/// Canonical layout ids are 64 lowercase hex chars (BLAKE3). The compiler joins
+/// the id into cache paths and deletes stale artifacts there, so an arbitrary id
+/// must never reach this module.
+fn is_canonical_layout_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes the previous successful artifact for `layout_id` before a recompile.
+/// Without this, a recompile that fails (new schema, compile error) leaves the
+/// old WASM + manifest in place and later extractions silently serve the stale
+/// module instead of surfacing the failure.
+fn clear_stale_artifacts(cache_dir: &Path, layout_id: &str) {
+    let _ = fs::remove_file(cache_dir.join(format!("{}.wasm", layout_id)));
+    let _ = fs::remove_dir_all(cache_dir.join(layout_id));
+}
+
+/// Path of the wasm artifact produced for `layout_id` in the shared target dir.
+fn wasm_artifact_path(wasm_target_dir: &Path, layout_id: &str) -> PathBuf {
+    wasm_target_dir
+        .join("wasm32-unknown-unknown/release")
+        .join(format!("{}.wasm", temp_crate_name(layout_id)))
+}
+
+/// Char-boundary-safe prefix. `&s[..n]` panics when `n` splits a UTF-8
+/// codepoint, and the extracted JSON passed here is arbitrary guest output.
+fn truncate_chars(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Build a compact, deterministic "layout priors" hint for the LLM codegen
 /// prompt: key-value pairs and transaction-table columns detected from the
 /// document. The LLM trusts these instead of rediscovering geometry blind,
@@ -115,7 +168,11 @@ pub struct LayoutManifest {
     pub cache_version: u32,
 }
 
-pub const CACHE_VERSION: u32 = 3;
+/// Bumped whenever the embedded guest stdlib or generated-module contract
+/// changes. Cached WASM built from an older guest must be recompiled instead of
+/// served: v4 changes `find_transaction_rows`/`rows_below` to the downward
+/// multi-page coordinate space and fixes the `_confidence` JSON shape.
+pub const CACHE_VERSION: u32 = 4;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`
@@ -123,12 +180,12 @@ pub const CACHE_VERSION: u32 = 3;
 /// Tauri bundle, which would make every cache-miss compile fail on user machines.
 const GUEST_SRC: &str = include_str!("../../optimus-guest/src/lib.rs");
 
-/// Writes the temp crate's lib.rs as a fixed prelude plus the generated user
-/// code, and writes the embedded guest stdlib as a sibling module. The `#[used]`
-/// statics pin alloc/free_buf so rustc emits them as wasm exports even though the
-/// generated `extract` never calls them directly.
+/// Writes the temp crate's `lib.rs` as a fixed prelude plus the generated user
+/// code. The temp crate skeleton (Cargo.toml + embedded guest stdlib) is written
+/// once per compile by [`prepare_temp_crate`]; only `lib.rs` changes per attempt.
+/// The `#[used]` statics pin alloc/free_buf so rustc emits them as wasm exports
+/// even though the generated `extract` never calls them directly.
 fn write_guest_lib(src_dir: &std::path::Path, rust_code: &str) -> Result<()> {
-    fs::write(src_dir.join("optimus_guest.rs"), GUEST_SRC)?;
     let prelude = r#"mod optimus_guest;
 use optimus_guest::*;
 
@@ -139,6 +196,54 @@ static __OPTIMUS_KEEP_FREE_BUF: unsafe extern "C" fn(*mut u8, usize) = optimus_g
 "#;
     fs::write(src_dir.join("lib.rs"), format!("{}{}", prelude, rust_code))?;
     Ok(())
+}
+
+/// Materializes the temp crate skeleton before the compile loop.
+///
+/// Cargo.toml and the embedded guest stdlib are constants for a given compile.
+/// They are written unconditionally (not only when missing): a temp crate left
+/// behind by a crash/kill — or by an older app version with a stale guest
+/// stdlib/manifest — used to poison every later compile for that layout.
+/// The per-layout compile lock plus `TempArtifactGuard` keep concurrent/repeat
+/// compiles safe.
+fn prepare_temp_crate(temp_crate_dir: &Path, layout_id: &str) -> Result<()> {
+    let src_dir = temp_crate_dir.join("src");
+    fs::create_dir_all(&src_dir)?;
+
+    let cargo_toml = format!(
+        r#"
+[package]
+name = "{crate_name}"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+# The validation module is tiny; "s" keeps compile latency down and is still
+# deterministic (the shipped artifact is this same source recompiled here).
+opt-level = "s"
+codegen-units = 1
+
+[workspace]
+"#,
+        crate_name = temp_crate_name(layout_id),
+    );
+    fs::write(temp_crate_dir.join("Cargo.toml"), cargo_toml)?;
+    fs::write(src_dir.join("optimus_guest.rs"), GUEST_SRC)?;
+    Ok(())
+}
+
+/// True when another (zero-delta) LLM call for `layout_id` would push the
+/// per-layout spend over the configured budget. `per_layout` already includes
+/// every recorded call, so the delta is intentionally zero.
+fn cost_limit_exceeded(tracker: &CostTracker, layout_id: &str, config: &CompilationConfig) -> bool {
+    tracker.would_exceed(
+        layout_id,
+        &TokenUsage::default(),
+        config.max_cost_per_layout_cents,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +295,12 @@ pub async fn compile_extraction_logic_with_flat_graph(
     // concurrency on the shared wasm target dir.
     let _compile_guard = layout_compile_lock(layout_id).lock_owned().await;
 
+    if !is_canonical_layout_id(layout_id) {
+        return Err(anyhow!("invalid layout id: {}", layout_id));
+    }
     fs::create_dir_all(cache_dir)?;
+    // A requested compile supersedes any previous artifact for this layout.
+    clear_stale_artifacts(cache_dir, layout_id);
     let wasm_target_dir = cache_dir.join("wasm_target");
     let flat_graph = match precomputed_flat_graph {
         Some(fg) => fg.to_string(),
@@ -199,6 +309,13 @@ pub async fn compile_extraction_logic_with_flat_graph(
     let graph_spans: Vec<TextSpan> = graph.nodes.iter().map(|n| n.span.clone()).collect();
     let features = crate::features::DocumentFeatures::compute(&graph_spans);
     let layout_priors = build_layout_priors(&features);
+    // When the deterministic detectors found tabular rows, a module that returns
+    // no rows is a failure, not a legitimately empty statement.
+    let expects_rows = !features.transaction_columns.is_empty()
+        || features
+            .table_columns
+            .as_ref()
+            .is_some_and(|cols| cols.len() >= 2);
 
     let (mut rust_code, init_usage) = codegen::generate_guest_rust_code(
         schema,
@@ -228,6 +345,11 @@ pub async fn compile_extraction_logic_with_flat_graph(
         dirs: vec![temp_crate_dir.clone()],
     };
 
+    // The crate skeleton is constant for this compile: write it before the loop
+    // (and overwrite any stale crate from a crashed older run). Only `src/lib.rs`
+    // is rewritten per attempt inside the loops below.
+    prepare_temp_crate(&temp_crate_dir, layout_id)?;
+
     // === COMPILE LOOP ===
     tracing::info!(
         "compile pipeline start | layout={} | schema_keys={} | model={} | backoff={}ms",
@@ -238,7 +360,11 @@ pub async fn compile_extraction_logic_with_flat_graph(
     );
     let mut backoff_ms = config.retry_backoff_ms;
     loop {
-        if cost_tracker.would_exceed(layout_id, &total_usage, config.max_cost_per_layout_cents) {
+        // Guard against *further* spend. `per_layout` already includes every call
+        // so far (the initial codegen was recorded above), so pass a zero delta.
+        // Previously `total_usage` — the same accumulated total — was passed as
+        // the "additional" cost too, double-counting and halving the budget.
+        if cost_limit_exceeded(cost_tracker, layout_id, config) {
             tracing::error!("Cost limit exceeded for layout {}", layout_id);
             return Err(anyhow!("Cost limit exceeded for layout {}", layout_id));
         }
@@ -252,100 +378,99 @@ pub async fn compile_extraction_logic_with_flat_graph(
         );
         tracing::debug!("Rust source ({} bytes):\n{}", rust_code.len(), rust_code);
 
-        fs::write(&rs_path, &rust_code)?;
+        // A module with no `extract` entry point can never link; skip the cargo
+        // invocation (and its latency/backoff) and go straight to the LLM fix.
+        let code_is_valid = !rust_code.trim().is_empty() && rust_code.contains("fn extract");
+        let mut stderr;
+        if code_is_valid {
+            fs::write(&rs_path, &rust_code)?;
 
-        let temp_crate_dir = cache_dir.join(format!("temp_crate_{}", layout_id));
-        let src_dir = temp_crate_dir.join("src");
-        fs::create_dir_all(&src_dir)?;
+            let src_dir = temp_crate_dir.join("src");
+            write_guest_lib(&src_dir, &rust_code)?;
 
-        // Self-contained crate: the guest stdlib is embedded as a module, so no
-        // path dependency (which would not exist in a bundled app) is needed.
-        let cargo_toml = r#"
-[package]
-name = "temp_wasm_module"
-version = "0.1.0"
-edition = "2021"
+            let output = cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
+                .output()
+                .await
+                .map_err(|e| anyhow!("Failed to invoke cargo: {}", e))?;
 
-[lib]
-crate-type = ["cdylib"]
+            compile_attempts += 1;
+            let elapsed = compile_start.elapsed();
 
-[profile.release]
-codegen-units = 1
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if !stdout.is_empty() {
+                tracing::debug!("cargo stdout ({} bytes):\n{}", stdout.len(), stdout);
+            }
+            if !stderr.is_empty() && output.status.success() {
+                tracing::debug!(
+                    "cargo stderr/warnings ({} bytes):\n{}",
+                    stderr.len(),
+                    stderr
+                );
+            }
 
-[workspace]
-"#;
-
-        fs::write(temp_crate_dir.join("Cargo.toml"), cargo_toml)?;
-        write_guest_lib(&src_dir, &rust_code)?;
-
-        let output = cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
-            .output()
-            .await
-            .map_err(|e| anyhow!("Failed to invoke cargo: {}", e))?;
-
-        compile_attempts += 1;
-        let elapsed = compile_start.elapsed();
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !stdout.is_empty() {
-            tracing::debug!("cargo stdout ({} bytes):\n{}", stdout.len(), stdout);
-        }
-        if !stderr.is_empty() && output.status.success() {
-            tracing::debug!(
-                "cargo stderr/warnings ({} bytes):\n{}",
-                stderr.len(),
-                stderr
-            );
-        }
-
-        if output.status.success() {
-            let compiled_wasm =
-                wasm_target_dir.join("wasm32-unknown-unknown/release/temp_wasm_module.wasm");
-            if let Ok(bytes) = fs::read(&compiled_wasm) {
-                match wasm_exports(&bytes) {
-                    Ok(exports) if exports.iter().any(|e| e == "extract") => {
-                        tracing::info!(
-                            "cargo build OK → attempt {}/{}, {:.2}s, wasm={} bytes, exports={}",
-                            compile_attempts,
-                            config.max_compile_retries,
-                            elapsed.as_secs_f64(),
-                            bytes.len(),
-                            exports.join(","),
-                        );
-                        fs::write(&wasm_path, bytes)?;
-                        break;
-                    }
-                    Ok(exports) => {
-                        tracing::warn!(
-                            "cargo build OK but wasm lacks 'extract' export → attempt {}/{}, exports={:?}",
-                            compile_attempts,
-                            config.max_compile_retries,
-                            exports,
-                        );
-                        stderr = format!(
-                            "the wasm module exports [{}] but has no 'extract' export — the generated code produced an empty/incomplete module",
-                            exports.join(", "),
-                        );
-                    }
+            if output.status.success() {
+                let compiled_wasm = wasm_artifact_path(&wasm_target_dir, layout_id);
+                match fs::read(&compiled_wasm) {
+                    Ok(bytes) => match wasm_exports(&bytes) {
+                        Ok(exports) if exports.iter().any(|e| e == "extract") => {
+                            tracing::info!(
+                                "cargo build OK → attempt {}/{}, {:.2}s, wasm={} bytes, exports={}",
+                                compile_attempts,
+                                config.max_compile_retries,
+                                elapsed.as_secs_f64(),
+                                bytes.len(),
+                                exports.join(","),
+                            );
+                            fs::write(&wasm_path, bytes)?;
+                            break;
+                        }
+                        Ok(exports) => {
+                            tracing::warn!(
+                                "cargo build OK but wasm lacks 'extract' export → attempt {}/{}, exports={:?}",
+                                compile_attempts,
+                                config.max_compile_retries,
+                                exports,
+                            );
+                            stderr = format!(
+                                "the wasm module exports [{}] but has no 'extract' export — the generated code produced an empty/incomplete module",
+                                exports.join(", "),
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "cargo build OK but could not inspect wasm exports → attempt {}/{}, error={}",
+                                compile_attempts,
+                                config.max_compile_retries,
+                                e,
+                            );
+                            stderr = format!("could not inspect wasm exports: {}", e);
+                        }
+                    },
+                    // A successful build whose artifact cannot be read is a real
+                    // I/O error — surface it instead of falling through to a
+                    // bogus LLM "fix" with warning-only stderr.
                     Err(e) => {
-                        tracing::warn!(
-                            "cargo build OK but could not inspect wasm exports → attempt {}/{}, error={}",
-                            compile_attempts,
-                            config.max_compile_retries,
-                            e,
+                        tracing::error!(
+                            "cargo build succeeded but artifact {:?} could not be read: {}",
+                            compiled_wasm,
+                            e
                         );
-                        stderr = format!("could not inspect wasm exports: {}", e);
+                        stderr = format!("compiled artifact unreadable: {}", e);
                     }
                 }
             }
+        } else {
+            compile_attempts += 1;
+            stderr =
+                "generated code contains no `extract` function — skipped cargo build".to_string();
         }
 
         tracing::warn!(
-            "cargo build FAIL → attempt {}/{}, {:.2}s\nstderr:\n{}",
+            "compile attempt {}/{} failed after {:.2}s\nstderr:\n{}",
             compile_attempts,
             config.max_compile_retries,
-            elapsed.as_secs_f64(),
+            compile_start.elapsed().as_secs_f64(),
             stderr,
         );
 
@@ -408,6 +533,17 @@ codegen-units = 1
         config.max_extraction_retries,
     );
     loop {
+        // Extraction fixes are LLM calls too. Without this guard the loop could
+        // spend unbounded money before its retry counter tripped; only the
+        // compile loop used to check the budget.
+        if cost_limit_exceeded(cost_tracker, layout_id, config) {
+            tracing::error!(
+                "Cost limit exceeded for layout {} during extraction validation",
+                layout_id
+            );
+            return Err(anyhow!("Cost limit exceeded for layout {}", layout_id));
+        }
+
         extraction_attempts += 1;
 
         let exec_error: Option<String>;
@@ -443,7 +579,8 @@ codegen-units = 1
         if !output_json.is_empty() {
             let parsed: Result<serde_json::Value, _> = serde_json::from_str(&output_json);
             if let Ok(ref val) = parsed {
-                if schema_matches(val, &schema_fields) && !extraction_is_empty(val, &schema_fields)
+                if schema_matches(val, &schema_fields)
+                    && !extraction_is_empty(val, &schema_fields, expects_rows)
                 {
                     tracing::info!(
                         "extraction OK → {} fields matched after {} validation attempts",
@@ -460,8 +597,8 @@ codegen-units = 1
                 tracing::debug!(
                     "Extraction validation: missing fields: {:?}, empty={}, got: {}",
                     missing,
-                    extraction_is_empty(val, &schema_fields),
-                    &output_json[..output_json.len().min(200)],
+                    extraction_is_empty(val, &schema_fields, expects_rows),
+                    truncate_chars(&output_json, 200),
                 );
             }
         }
@@ -489,7 +626,7 @@ codegen-units = 1
             let got = if output_json.is_empty() {
                 exec_error.as_deref().unwrap_or("no output").to_string()
             } else {
-                output_json[..output_json.len().min(200)].to_string()
+                truncate_chars(&output_json, 200).to_string()
             };
             return Err(anyhow!(
                 "Extraction validation failed after {} attempts: expected schema {} got {}",
@@ -527,7 +664,7 @@ codegen-units = 1
             let got = if output_json.is_empty() {
                 exec_error.as_deref().unwrap_or("no output").to_string()
             } else {
-                output_json[..output_json.len().min(200)].to_string()
+                truncate_chars(&output_json, 200).to_string()
             };
             tracing::error!("Extraction validation failed and no LLM provider available");
             return Err(anyhow!(
@@ -574,8 +711,7 @@ codegen-units = 1
 
         tracing::info!("recompile OK → {:.2}s", rec_elapsed.as_secs_f64());
 
-        let compiled_wasm =
-            wasm_target_dir.join("wasm32-unknown-unknown/release/temp_wasm_module.wasm");
+        let compiled_wasm = wasm_artifact_path(&wasm_target_dir, layout_id);
         if let Ok(bytes) = fs::read(&compiled_wasm) {
             fs::write(&wasm_path, &bytes)?;
             wasm_bytes = bytes;
@@ -641,7 +777,29 @@ fn schema_matches(val: &serde_json::Value, fields: &[codegen::SchemaField]) -> b
 ///
 /// Array fields are ignored: a statement may legitimately have zero rows. An
 /// all-array or empty schema is likewise accepted (nothing to be empty about).
-fn extraction_is_empty(val: &serde_json::Value, fields: &[codegen::SchemaField]) -> bool {
+fn extraction_is_empty(
+    val: &serde_json::Value,
+    fields: &[codegen::SchemaField],
+    expects_rows: bool,
+) -> bool {
+    // The detectors found tabular rows but the module returned none: treat as a
+    // failed extraction so it is not cached as a "successful" empty extractor.
+    // When the schema declares array fields, the rows are the primary signal:
+    // if any array has items the extraction is meaningful even when every scalar
+    // came back as "Unknown" (common for transaction statements).
+    if expects_rows {
+        let arrays: Vec<&codegen::SchemaField> =
+            fields.iter().filter(|f| f.field_type == "array").collect();
+        if !arrays.is_empty() {
+            return !arrays.iter().any(|f| {
+                matches!(
+                    val.get(&f.name),
+                    Some(serde_json::Value::Array(items)) if !items.is_empty()
+                )
+            });
+        }
+    }
+
     let scalars: Vec<&codegen::SchemaField> =
         fields.iter().filter(|f| f.field_type != "array").collect();
     if scalars.is_empty() {
@@ -711,7 +869,12 @@ fn run_wasm_module(wasm_bytes: &[u8], flat_graph: &str) -> Result<String> {
     let free_fn = instance.get_typed_func::<(u32, u32), ()>(&mut store, "free_buf")?;
 
     let graph_bytes = flat_graph.as_bytes();
-    let graph_len = graph_bytes.len() as u32;
+    let graph_len = u32::try_from(graph_bytes.len()).map_err(|_| {
+        anyhow!(
+            "flat graph is {} bytes, which exceeds the wasm u32 address limit",
+            graph_bytes.len()
+        )
+    })?;
     let guest_ptr = alloc_fn.call(&mut store, graph_len)?;
     memory.write(&mut store, guest_ptr as usize, graph_bytes)?;
 
@@ -733,10 +896,15 @@ fn run_wasm_module(wasm_bytes: &[u8], flat_graph: &str) -> Result<String> {
         ));
     }
 
+    // `result_ptr` is guest-controlled; `result_ptr + 4` can overflow u32 for a
+    // crafted/corrupted module (panic in debug, wrap in release).
+    let data_start = (result_ptr as usize)
+        .checked_add(4)
+        .ok_or_else(|| anyhow!("result pointer overflow"))?;
     let mut result_bytes = vec![0u8; result_len as usize];
-    memory.read(&store, (result_ptr + 4) as usize, &mut result_bytes)?;
+    memory.read(&store, data_start, &mut result_bytes)?;
 
-    let _ = free_fn.call(&mut store, (result_ptr, result_len + 4));
+    let _ = free_fn.call(&mut store, (result_ptr, result_len.saturating_add(4)));
     let _ = free_fn.call(&mut store, (guest_ptr, graph_len));
 
     Ok(String::from_utf8(result_bytes)?)
@@ -763,11 +931,42 @@ pub fn compile_extraction_logic_sync_with_flat_graph(
     schema: &str,
     cache_dir: &Path,
 ) -> Result<Vec<u8>> {
+    let config = CompilationConfig::default();
+    compile_extraction_logic_sync_with_flat_graph_and_config(
+        layout_id, graph, flat_graph, schema, cache_dir, &config,
+    )
+}
+
+/// Synchronous wrapper that honours a caller-supplied [`CompilationConfig`]
+/// (e.g. `[compilation]` from `optimus.toml` instead of the compiled defaults).
+#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+pub fn compile_extraction_logic_sync_with_config(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    schema: &str,
+    cache_dir: &Path,
+    config: &CompilationConfig,
+) -> Result<Vec<u8>> {
+    compile_extraction_logic_sync_with_flat_graph_and_config(
+        layout_id, graph, None, schema, cache_dir, config,
+    )
+}
+
+/// Synchronous wrapper combining a pre-serialized flat graph and an explicit
+/// [`CompilationConfig`].
+#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+pub fn compile_extraction_logic_sync_with_flat_graph_and_config(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    flat_graph: Option<&str>,
+    schema: &str,
+    cache_dir: &Path,
+    config: &CompilationConfig,
+) -> Result<Vec<u8>> {
     use std::sync::OnceLock;
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     let rt =
         RT.get_or_init(|| tokio::runtime::Runtime::new().expect("failed to create tokio runtime"));
-    let config = CompilationConfig::default();
     let mut tracker = CostTracker::default();
     rt.block_on(compile_extraction_logic_with_flat_graph(
         layout_id,
@@ -775,7 +974,7 @@ pub fn compile_extraction_logic_sync_with_flat_graph(
         flat_graph,
         schema,
         cache_dir,
-        &config,
+        config,
         None,
         &mut tracker,
         None,
@@ -808,26 +1007,47 @@ mod tests {
     fn all_unknown_scalars_is_empty() {
         let fields = vec![scalar("invoice_number"), scalar("total")];
         let val = serde_json::json!({"invoice_number": "Unknown", "total": ""});
-        assert!(extraction_is_empty(&val, &fields));
+        assert!(extraction_is_empty(&val, &fields, false));
     }
 
     #[test]
     fn one_real_scalar_is_not_empty() {
         let fields = vec![scalar("invoice_number"), scalar("total")];
         let val = serde_json::json!({"invoice_number": "INV-1", "total": "Unknown"});
-        assert!(!extraction_is_empty(&val, &fields));
+        assert!(!extraction_is_empty(&val, &fields, false));
     }
 
     #[test]
     fn array_only_schema_is_never_empty() {
         let fields = vec![array("transactions")];
         let val = serde_json::json!({"transactions": []});
-        assert!(!extraction_is_empty(&val, &fields));
+        assert!(!extraction_is_empty(&val, &fields, false));
+    }
+
+    #[test]
+    fn empty_rows_flagged_when_rows_expected() {
+        let fields = vec![array("transactions")];
+        let empty = serde_json::json!({"transactions": []});
+        assert!(extraction_is_empty(&empty, &fields, true));
+        let with_rows = serde_json::json!({"transactions": [{"date": "26-Jun-2025"}]});
+        assert!(!extraction_is_empty(&with_rows, &fields, true));
+    }
+
+    #[test]
+    fn rows_present_with_unknown_scalars_is_not_empty() {
+        // Transaction statements: the rows are what matter; all-"Unknown"
+        // scalars must not mark the extraction as empty.
+        let fields = vec![scalar("account_number"), array("transactions")];
+        let val = serde_json::json!({
+            "account_number": "Unknown",
+            "transactions": [{"date": "26-Jun-2025"}],
+        });
+        assert!(!extraction_is_empty(&val, &fields, true));
     }
 
     #[test]
     fn empty_schema_is_never_empty() {
-        assert!(!extraction_is_empty(&serde_json::json!({}), &[]));
+        assert!(!extraction_is_empty(&serde_json::json!({}), &[], false));
     }
 
     #[test]
@@ -847,5 +1067,80 @@ mod tests {
         let bad = serde_json::json!({"transactions": [{"amount": "1"}]});
         assert!(field_matches(&ok, &field));
         assert!(!field_matches(&bad, &field));
+    }
+
+    #[test]
+    fn cost_guard_uses_zero_delta_per_layout_budget() {
+        let config = CompilationConfig::default(); // 50 cents per layout
+        let mut tracker = CostTracker::default();
+        assert!(!cost_limit_exceeded(&tracker, "layout-a", &config));
+
+        tracker.record(
+            "layout-a",
+            &TokenUsage {
+                estimated_cost_cents: 50,
+                ..Default::default()
+            },
+        );
+        // Exactly at budget is not "would exceed".
+        assert!(!cost_limit_exceeded(&tracker, "layout-a", &config));
+
+        tracker.record(
+            "layout-a",
+            &TokenUsage {
+                estimated_cost_cents: 1,
+                ..Default::default()
+            },
+        );
+        assert!(cost_limit_exceeded(&tracker, "layout-a", &config));
+        // Budgets are per layout, not shared.
+        assert!(!cost_limit_exceeded(&tracker, "layout-b", &config));
+    }
+
+    #[test]
+    fn clear_stale_artifacts_removes_previous_compile() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "c".repeat(64);
+        let wasm = dir.path().join(format!("{}.wasm", layout_id));
+        let artifact_dir = dir.path().join(&layout_id);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(&wasm, b"old wasm").unwrap();
+        std::fs::write(artifact_dir.join("manifest.json"), b"{}").unwrap();
+
+        clear_stale_artifacts(dir.path(), &layout_id);
+
+        assert!(!wasm.exists());
+        assert!(!artifact_dir.exists());
+    }
+
+    #[test]
+    fn compiler_rejects_non_canonical_layout_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = optimus_core::build_spatial_graph(Vec::new());
+        let err = compile_extraction_logic_sync("../evil", &graph, "{}", dir.path())
+            .expect_err("hostile layout id must be rejected");
+        assert!(err.to_string().contains("invalid layout id"), "{err}");
+    }
+
+    #[test]
+    fn prepare_temp_crate_replaces_stale_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let crate_dir = dir.path().join("temp_crate_layout");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        // Simulate a temp crate left behind by a crash / older app version.
+        std::fs::write(crate_dir.join("Cargo.toml"), "stale manifest").unwrap();
+        std::fs::write(crate_dir.join("src/optimus_guest.rs"), "stale guest").unwrap();
+
+        prepare_temp_crate(&crate_dir, "abc123").unwrap();
+
+        let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("name = \"optw_abc123\""));
+        let guest = std::fs::read_to_string(crate_dir.join("src/optimus_guest.rs")).unwrap();
+        assert_eq!(guest, GUEST_SRC);
+
+        write_guest_lib(&crate_dir.join("src"), "fn extract() {}").unwrap();
+        let lib = std::fs::read_to_string(crate_dir.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("mod optimus_guest;"));
+        assert!(lib.contains("fn extract() {}"));
     }
 }

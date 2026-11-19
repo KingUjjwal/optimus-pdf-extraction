@@ -44,18 +44,6 @@ fn load_llm_config(cache_dir: Option<&Path>) -> OptimusConfig {
 }
 
 #[tracing::instrument]
-pub fn get_llm_provider() -> Option<Box<dyn LlmProvider>> {
-    let cache_dir = std::env::current_dir()
-        .ok()
-        .map(|d| d.join("optimus_cache"));
-    let config = load_llm_config(cache_dir.as_deref()).llm;
-    if !config.provider_enabled {
-        return None;
-    }
-    create_provider(&config)
-}
-
-#[tracing::instrument]
 pub fn get_llm_provider_with_cache_dir(cache_dir: &Path) -> Option<Box<dyn LlmProvider>> {
     let config = load_llm_config(Some(cache_dir)).llm;
     if !config.provider_enabled {

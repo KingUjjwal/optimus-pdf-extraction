@@ -4,7 +4,7 @@
 
 Optimus combines **R-Tree spatial indexing**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, and **agentic JIT guest code compilation (Rust → WASM)** for fast, sandboxed, accurate document extraction.
 
-Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~130 tests, 8 Rust crates, 60+ Make targets.
+Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 tests, 8 Rust crates, 60+ Make targets.
 
 > **Toolchain:** Rust ≥ 1.96 (wasmtime 49 MSRV), `wasm32-unknown-unknown` target. See `rust-toolchain.toml`.
 
@@ -55,6 +55,7 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~130 te
 - `pdf_oxide 0.3` span extraction with font metadata (`font_size`, `is_bold`, `is_italic`) + `#[cfg(test)]` mock fallback
 - Text-quality gating: U+FFFD / dollar-as-space / substitution-cipher garble / CID-C1 detectors with per-page OCR reasons (`text_quality.rs`)
 - PDF type classification: text / scanned / image / mixed via lopdf content-stream sampling, with span-based fallback (`classify.rs`)
+- Multi-page stacking in one y-up space: pages are placed downward by their MediaBox height + 50px, so descending y is reading order and sparse pages never overlap the next
 - O(N log N) R-Tree spatial indexing (`rstar`)
 - Cardinal neighbor detection (top/bottom/left/right, 5px tolerance)
 - ASCII + Markdown grid generation with configurable bucket sizes + `--font-stats--` footer + `compact_grid` token savings
@@ -67,8 +68,8 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~130 te
 - `repair_layout()` auto-recovers from partial corruption
 
 ### Schema Inference
-- **Heuristic**: `infer_schema(spans)` — finds `Label:` spans → nearest right-neighbor value → infers type (`date`/`number`/`string`), plus deterministic key-value detection (`table_kv.rs`) and a font-aware prose filter
-- **LLM**: `discover_schema(grid, provider)` — sends compacted ASCII grid to OpenAI/DeepSeek/Anthropic → JSON schema
+- **Heuristic**: `discover_schema_from_spans(spans)` — finds `Label:` spans → nearest right-neighbor value → infers type (`date`/`number`/`string`), plus deterministic key-value detection (`table_kv.rs`), a font-aware prose filter, and a `transactions` **array** field (with detected columns) when `detect_transactions_columns` recognizes a repeated table. Bare `infer_schema(spans)` is the same without the array augmentation.
+- **LLM**: `discover_schema_llm(grid, provider, custom_prompt)` — sends compacted ASCII grid to OpenAI/DeepSeek/Anthropic → JSON schema. Supports scalar (`{"field":"type"}`) and array (`{"field":{"type":"array","columns":{"Header":"key"}}}`) fields; an optional custom prompt is treated as authoritative.
 - **Codegen priors**: deterministic `key_value_pairs` + `transaction_columns` hints injected into the LLM codegen prompt
 - **Manual**: JSON editor with validation in Schema tab
 
@@ -79,7 +80,7 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~130 te
 - Extraction validation loop: runs WASM, checks all schema fields present, LLM fix if missing (max 3 attempts)
 - Artifact caching: `{cache_dir}/{layout_id}/` with `{layout_id}.wasm`, `source.rs`, `manifest.json`
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=3`): stale entries flagged
+- Cache versioning (`CACHE_VERSION=4`): stale entries flagged
 
 ### High-Throughput Extraction
 - Wasmtime JIT execution (Cranelift `OptLevel::Speed`)
@@ -117,7 +118,7 @@ make dev                # Tauri desktop app (Rust + frontend HMR)
 make dev-frontend       # Vite dev server only
 make build              # Build entire workspace (debug)
 make check              # Cargo check + tsc --noEmit
-make test               # All tests (~130)
+make test               # All tests (~180)
 make test-all           # Full CI gate: lint + tests
 ```
 
@@ -253,7 +254,7 @@ dir = "./optimus_cache"
 
 ## Test Suite
 
-~130 tests across the workspace (unit + integration), plus 6 `proptest`
+~180 tests across the workspace (unit + integration), plus 6 `proptest`
 property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 
 | Suite | Location |

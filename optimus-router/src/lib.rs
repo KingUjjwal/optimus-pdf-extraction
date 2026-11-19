@@ -6,6 +6,20 @@ use std::sync::OnceLock;
 
 pub const MAX_ANCHORS: usize = 5;
 
+/// Layout IDs are BLAKE3 256-bit hashes formatted as 64 lowercase hex chars.
+/// Validate before using one in a filesystem path: an unvalidated id allows
+/// path traversal (`../../evil`) via `cache_dir.join(format!("{}.wasm", id))`.
+pub fn is_valid_layout_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Process-wide default detector. `AnchorDetector::default()` allocates ~27
+/// strings; building it per span-page (as `extract_anchors*` did) was pure waste.
+fn default_detector() -> &'static AnchorDetector {
+    static DEFAULT: OnceLock<AnchorDetector> = OnceLock::new();
+    DEFAULT.get_or_init(AnchorDetector::default)
+}
+
 /// A detected layout anchor with position and page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Anchor {
@@ -79,7 +93,13 @@ impl AnchorDetector {
     pub fn with_patterns(patterns: Vec<String>) -> Self {
         let compiled = patterns
             .into_iter()
-            .filter_map(|p| regex::Regex::new(&p).ok())
+            .filter_map(|p| match regex::Regex::new(&p) {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    tracing::warn!("ignoring invalid anchor pattern {:?}: {}", p, e);
+                    None
+                }
+            })
             .collect();
         Self {
             custom_patterns: compiled,
@@ -92,9 +112,7 @@ impl AnchorDetector {
 /// Flags elements ending in colons, entirely uppercase letters, or matching common keywords.
 #[tracing::instrument(skip_all)]
 pub fn is_potential_anchor(text: &str) -> bool {
-    // A default detector is immutable; build it once instead of per span.
-    static DEFAULT: OnceLock<AnchorDetector> = OnceLock::new();
-    detect_anchor(DEFAULT.get_or_init(AnchorDetector::default), text)
+    detect_anchor(default_detector(), text)
 }
 
 /// Detects anchors using a custom detector configuration.
@@ -146,7 +164,7 @@ pub fn detect_anchor(detector: &AnchorDetector, text: &str) -> bool {
 /// Extracts sorted anchors on the first page, sorted top-to-bottom and left-to-right.
 #[tracing::instrument(skip_all)]
 pub fn extract_anchors(spans: &[TextSpan]) -> Vec<Anchor> {
-    extract_anchors_with_detector_page(spans, &AnchorDetector::default(), 0)
+    extract_anchors_with_detector_page(spans, default_detector(), 0)
 }
 
 /// Extracts sorted anchors using a custom detector for a specific page.
@@ -189,12 +207,9 @@ pub fn extract_anchors_with_detector(spans: &[TextSpan], detector: &AnchorDetect
 #[tracing::instrument(skip_all)]
 pub fn extract_anchors_multi_page(spans_by_page: &[Vec<TextSpan>]) -> Vec<Anchor> {
     let mut anchors = Vec::new();
+    let detector = default_detector();
     for (page, spans) in spans_by_page.iter().enumerate() {
-        anchors.extend(extract_anchors_with_detector_page(
-            spans,
-            &AnchorDetector::default(),
-            page,
-        ));
+        anchors.extend(extract_anchors_with_detector_page(spans, detector, page));
     }
     anchors.sort_by(|a, b| {
         a.page
@@ -254,19 +269,22 @@ pub fn calculate_layout_id(spans: &[TextSpan]) -> String {
     };
 
     if top_anchors.len() < 2 {
+        // No layout fingerprint is possible with fewer than two anchors.
+        // Hash a full content signature (text, page, coordinates) instead of
+        // only the total text length + first/last coordinates: documents with
+        // identical shapes but different text must not share a layout id, or
+        // they would silently reuse each other's cached extractor.
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"fallback-no-sufficient-anchors");
-        let total_len: usize = spans.iter().map(|s| s.text.len()).sum();
-        hasher.update(&total_len.to_le_bytes());
-        let count = spans.len() as u64;
-        hasher.update(&count.to_le_bytes());
-        if let Some(first) = spans.first() {
-            hasher.update(&first.x0.to_le_bytes());
-            hasher.update(&first.y0.to_le_bytes());
-        }
-        if let Some(last) = spans.last() {
-            hasher.update(&last.x0.to_le_bytes());
-            hasher.update(&last.y0.to_le_bytes());
+        hasher.update(b"fallback-content-signature");
+        hasher.update(&(spans.len() as u64).to_le_bytes());
+        for s in spans {
+            hasher.update(&(s.text.len() as u64).to_le_bytes());
+            hasher.update(s.text.as_bytes());
+            hasher.update(&s.page.unwrap_or(0).to_le_bytes());
+            hasher.update(&s.x0.to_bits().to_le_bytes());
+            hasher.update(&s.y0.to_bits().to_le_bytes());
+            hasher.update(&s.x1.to_bits().to_le_bytes());
+            hasher.update(&s.y1.to_bits().to_le_bytes());
         }
         return hasher.finalize().to_hex().to_string();
     }
@@ -305,6 +323,14 @@ impl LayoutDb {
             .map(|v| v.map(|iv| iv.to_vec()))
     }
 
+    /// Stores compiled WASM bytes under `layout_id`.
+    ///
+    /// Callers must pass a canonical layout id (`is_valid_layout_id`) — e.g. the
+    /// output of [`calculate_layout_id`]. Layout ids are joined into filesystem
+    /// paths by [`is_layout_cached`], [`LayoutDb::validate_layout`] and
+    /// [`LayoutDb::repair_layout`]; storing arbitrary keys (e.g. `../../evil`)
+    /// would poison the cache, even though `lookup`/`remove` stay permissive
+    /// for legacy rows.
     #[tracing::instrument(skip(self, wasm_bytes), fields(layout_id = %layout_id))]
     pub fn store(&self, layout_id: &str, wasm_bytes: &[u8]) -> Result<(), sled::Error> {
         self.db.insert(layout_id.as_bytes(), wasm_bytes)?;
@@ -312,12 +338,25 @@ impl LayoutDb {
         Ok(())
     }
 
+    /// Existence check that does not copy the (potentially large) WASM blob out
+    /// of sled, unlike `lookup`.
+    #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
+    pub fn contains(&self, layout_id: &str) -> Result<bool, sled::Error> {
+        self.db.contains_key(layout_id.as_bytes())
+    }
+
+    /// Lists cached layout ids.
+    ///
+    /// Rows whose key is not a canonical 64-char lowercase hex id are filtered
+    /// out: callers join these strings into `cache_dir` paths, so a legacy or
+    /// corrupted key must never escape as a path component.
     #[tracing::instrument(skip(self))]
     pub fn list_layouts(&self) -> Vec<String> {
         self.db
             .iter()
             .filter_map(|r| r.ok())
-            .filter_map(|(k, _)| String::from_utf8(k.to_vec()).ok())
+            .filter_map(|(k, _)| std::str::from_utf8(&k).ok().map(str::to_owned))
+            .filter(|k| is_valid_layout_id(k))
             .collect()
     }
 
@@ -335,17 +374,27 @@ impl LayoutDb {
 
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
     pub fn validate_layout(&self, layout_id: &str) -> LayoutHealth {
+        if !is_valid_layout_id(layout_id) {
+            return LayoutHealth {
+                layout_id: layout_id.to_string(),
+                wasm_ok: false,
+                manifest_ok: false,
+                source_ok: false,
+                sled_ok: false,
+            };
+        }
         let wasm_path = self.path.join(format!("{}.wasm", layout_id));
         let manifest_path = self.path.join(layout_id).join("manifest.json");
         let source_path = self.path.join(layout_id).join("source.rs");
 
-        let wasm_ok = wasm_path.exists()
-            && fs::metadata(&wasm_path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
+        // `metadata()` success already implies existence; the extra `exists()`
+        // was a redundant (and racy) syscall.
+        let wasm_ok = fs::metadata(&wasm_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
         let manifest_ok = manifest_path.exists();
         let source_ok = source_path.exists();
-        let sled_ok = self.lookup(layout_id).unwrap_or(None).is_some();
+        let sled_ok = self.contains(layout_id).unwrap_or(false);
 
         LayoutHealth {
             layout_id: layout_id.to_string(),
@@ -358,23 +407,48 @@ impl LayoutDb {
 
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
     pub fn repair_layout(&self, layout_id: &str) -> Result<(), String> {
+        // Validate before joining into a path — `repair_layout` can remove the
+        // artifact directory on the failure path.
+        if !is_valid_layout_id(layout_id) {
+            return Err(format!("invalid layout id: {}", layout_id));
+        }
         let health = self.validate_layout(layout_id);
         let wasm_path = self.path.join(format!("{}.wasm", layout_id));
         let artifact_dir = self.path.join(layout_id);
-        let _ = fs::create_dir_all(&artifact_dir);
+        fs::create_dir_all(&artifact_dir)
+            .map_err(|e| format!("create {:?}: {}", artifact_dir, e))?;
 
         if !health.wasm_ok && health.sled_ok {
-            if let Ok(Some(bytes)) = self.lookup(layout_id) {
-                let _ = fs::write(&wasm_path, &bytes);
-                return Ok(());
-            }
+            // Do not silently report success when the repair itself failed.
+            return match self.lookup(layout_id) {
+                Ok(Some(bytes)) if bytes.starts_with(b"\0asm") => fs::write(&wasm_path, &bytes)
+                    .map_err(|e| format!("write {:?}: {}", wasm_path, e)),
+                Ok(Some(_)) => {
+                    // Older CLI builds stored the literal `"cached"` marker.
+                    // Writing it to disk would create a corrupt module; drop the
+                    // entry so the next extraction recompiles.
+                    let _ = self.remove(layout_id);
+                    Err(format!(
+                        "cannot repair {}: sled bytes are not a WASM module",
+                        layout_id
+                    ))
+                }
+                Ok(None) => Err(format!(
+                    "cannot repair {}: sled reports cached but no bytes",
+                    layout_id
+                )),
+                Err(e) => Err(format!(
+                    "cannot repair {}: sled lookup failed: {}",
+                    layout_id, e
+                )),
+            };
         }
 
         if !health.sled_ok && health.wasm_ok {
-            if let Ok(bytes) = fs::read(&wasm_path) {
-                let _ = self.store(layout_id, &bytes);
-                return Ok(());
-            }
+            let bytes = fs::read(&wasm_path).map_err(|e| format!("read {:?}: {}", wasm_path, e))?;
+            return self
+                .store(layout_id, &bytes)
+                .map_err(|e| format!("store {}: {}", layout_id, e));
         }
 
         if !health.wasm_ok && !health.sled_ok {
@@ -409,12 +483,19 @@ impl std::fmt::Debug for LayoutDb {
 /// Tries file-based lookup first (fast, no sled overhead), then sled LayoutDb.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn is_layout_cached(layout_id: &str, cache_dir: &Path) -> bool {
+    if !is_valid_layout_id(layout_id) {
+        return false;
+    }
     let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    if wasm_path.exists() {
+    // A truncated/0-byte artifact (e.g. an interrupted write) is not a hit.
+    if fs::metadata(&wasm_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+    {
         return true;
     }
     if let Ok(db) = LayoutDb::open(cache_dir) {
-        if let Ok(Some(_)) = db.lookup(layout_id) {
+        if db.contains(layout_id).unwrap_or(false) {
             return true;
         }
     }
@@ -424,11 +505,16 @@ pub fn is_layout_cached(layout_id: &str, cache_dir: &Path) -> bool {
 /// Checks if a layout is cached using an existing LayoutDb reference (avoids reopening sled).
 #[tracing::instrument(level = "debug", skip(db))]
 pub fn is_layout_cached_with_db(layout_id: &str, db: &LayoutDb, cache_dir: &Path) -> bool {
-    if db.lookup(layout_id).unwrap_or(None).is_some() {
+    if !is_valid_layout_id(layout_id) {
+        return false;
+    }
+    if db.contains(layout_id).unwrap_or(false) {
         return true;
     }
     let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    wasm_path.exists()
+    fs::metadata(&wasm_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -556,36 +642,127 @@ mod tests {
     }
 
     #[test]
+    fn test_layout_id_fallback_distinguishes_equal_shape_content() {
+        // Both documents have one span, identical geometry, and equal text
+        // length; only the text differs. The fallback fingerprint must not
+        // collide or they would share a cached extractor.
+        let doc_a = vec![text_span("alpha", 50.0, 700.0)];
+        let doc_b = vec![text_span("bravo", 50.0, 700.0)];
+
+        let id_a = calculate_layout_id(&doc_a);
+        let id_b = calculate_layout_id(&doc_b);
+
+        assert!(is_valid_layout_id(&id_a));
+        assert!(is_valid_layout_id(&id_b));
+        assert_ne!(
+            id_a, id_b,
+            "different text must produce different layout ids"
+        );
+        assert_eq!(
+            id_a,
+            calculate_layout_id(&doc_a),
+            "identical inputs must produce the same layout id"
+        );
+    }
+
+    #[test]
+    fn test_layout_id_fallback_empty_spans_is_stable() {
+        let id_a = calculate_layout_id(&[]);
+        let id_b = calculate_layout_id(&[]);
+        assert_eq!(id_a, id_b);
+        assert!(is_valid_layout_id(&id_a));
+    }
+
+    fn text_span(text: &str, x0: f32, y0: f32) -> TextSpan {
+        TextSpan {
+            text: text.to_string(),
+            x0,
+            y0,
+            x1: x0 + 40.0,
+            y1: y0 + 10.0,
+            page: Some(1),
+            font_size: 10.0,
+            is_bold: false,
+            is_italic: false,
+        }
+    }
+
+    #[test]
     fn test_layout_db_store_and_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let db = LayoutDb::open(dir.path()).unwrap();
 
-        let layout_id = "abc123def";
+        let layout_id = "a".repeat(64);
         let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]; // minimal wasm header
 
-        assert!(db.lookup(layout_id).unwrap().is_none());
+        assert!(db.lookup(&layout_id).unwrap().is_none());
 
-        db.store(layout_id, &wasm_bytes).unwrap();
-        let retrieved = db.lookup(layout_id).unwrap();
+        db.store(&layout_id, &wasm_bytes).unwrap();
+        let retrieved = db.lookup(&layout_id).unwrap();
         assert_eq!(retrieved, Some(wasm_bytes.clone()));
 
         let layouts = db.list_layouts();
-        assert_eq!(layouts, vec![layout_id.to_string()]);
+        assert_eq!(layouts, vec![layout_id.clone()]);
 
-        db.remove(layout_id).unwrap();
-        assert!(db.lookup(layout_id).unwrap().is_none());
+        db.remove(&layout_id).unwrap();
+        assert!(db.lookup(&layout_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_list_layouts_filters_invalid_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+
+        let valid = "b".repeat(64);
+        db.store(&valid, b"wasm").unwrap();
+        // Legacy / hostile rows stored directly must not be listed: callers
+        // join these strings into filesystem paths.
+        db.store("legacy-key", b"wasm").unwrap();
+        db.store("../etc/passwd", b"wasm").unwrap();
+        db.store(&"A".repeat(64), b"wasm").unwrap(); // uppercase is not canonical
+
+        assert_eq!(db.list_layouts(), vec![valid]);
+        // Lookup remains permissive for the legacy row.
+        assert!(db.lookup("legacy-key").unwrap().is_some());
+    }
+
+    #[test]
+    fn repair_layout_rejects_non_wasm_sled_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "f".repeat(64);
+        // Legacy CLI placeholder, not a WASM module.
+        db.store(&layout_id, b"cached").unwrap();
+
+        let err = db.repair_layout(&layout_id).expect_err("placeholder");
+        assert!(err.contains("not a WASM module"), "{err}");
+        assert!(!dir.path().join(format!("{}.wasm", layout_id)).exists());
+        assert!(
+            db.lookup(&layout_id).unwrap().is_none(),
+            "corrupt entry should be removed so the next run recompiles"
+        );
     }
 
     #[test]
     fn test_is_layout_cached_from_file() {
         let dir = tempfile::tempdir().unwrap();
-        let layout_id = "test_layout_42";
+        let layout_id = "a".repeat(64);
         let wasm_path = dir.path().join(format!("{}.wasm", layout_id));
         std::fs::write(&wasm_path, b"fake wasm").unwrap();
 
-        assert!(is_layout_cached(layout_id, dir.path()));
+        assert!(is_layout_cached(&layout_id, dir.path()));
 
         std::fs::remove_file(&wasm_path).unwrap();
-        assert!(!is_layout_cached(layout_id, dir.path()));
+        assert!(!is_layout_cached(&layout_id, dir.path()));
+    }
+
+    #[test]
+    fn invalid_layout_ids_rejected() {
+        assert!(is_valid_layout_id(&"a".repeat(64)));
+        assert!(!is_valid_layout_id("short"));
+        assert!(!is_valid_layout_id(&"A".repeat(64))); // uppercase is not canonical
+        assert!(!is_valid_layout_id("../etc/passwd"));
+        assert!(!is_valid_layout_id(&"g".repeat(64)));
+        assert!(!is_layout_cached("../evil", std::path::Path::new(".")));
     }
 }

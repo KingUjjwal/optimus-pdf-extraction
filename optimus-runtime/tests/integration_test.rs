@@ -318,28 +318,30 @@ fn test_error_propagation_bad_input() {
 fn test_layout_db_integration() {
     let db_dir = tempfile::tempdir().unwrap();
 
-    let layout_id = "test_layout_integration";
+    // Must be a canonical 64-lowercase-hex id: `is_layout_cached` validates ids
+    // before joining them into a filesystem path.
+    let layout_id = "a".repeat(64);
     let fake_wasm = vec![0x00, 0x61, 0x73, 0x6d];
 
     // Store via LayoutDb
     {
         let db = LayoutDb::open(db_dir.path()).unwrap();
-        assert!(db.lookup(layout_id).unwrap().is_none());
-        db.store(layout_id, &fake_wasm).unwrap();
-        let retrieved = db.lookup(layout_id).unwrap();
+        assert!(db.lookup(&layout_id).unwrap().is_none());
+        db.store(&layout_id, &fake_wasm).unwrap();
+        let retrieved = db.lookup(&layout_id).unwrap();
         assert_eq!(retrieved, Some(fake_wasm.clone()));
     } // db dropped — sled flushes and releases lock
 
     // Now check via is_layout_cached (opens its own sled instance)
-    assert!(is_layout_cached(layout_id, db_dir.path()));
+    assert!(is_layout_cached(&layout_id, db_dir.path()));
 
     // Remove and verify
     {
         let db = LayoutDb::open(db_dir.path()).unwrap();
-        db.remove(layout_id).unwrap();
-        assert!(db.lookup(layout_id).unwrap().is_none());
+        db.remove(&layout_id).unwrap();
+        assert!(db.lookup(&layout_id).unwrap().is_none());
     }
-    assert!(!is_layout_cached(layout_id, db_dir.path()));
+    assert!(!is_layout_cached(&layout_id, db_dir.path()));
 }
 
 #[test]

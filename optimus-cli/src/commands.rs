@@ -54,29 +54,10 @@ pub fn batch_extract(input: &Path, output: &Path, cache: &Path) -> Result<()> {
         eprintln!("  FAIL [{}]: {} — {}", f.stage, f.path.display(), f.error);
     }
 
-    let records_json: Vec<serde_json::Value> = summary
-        .records
-        .iter()
-        .map(|r| {
-            serde_json::Value::Object(
-                r.fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let field_names: Vec<&str> = if records_json.is_empty() {
-        vec![]
-    } else {
-        records_json[0]
-            .as_object()
-            .map(|o| o.keys().map(|k| k.as_str()).collect())
-            .unwrap_or_default()
-    };
-
-    let batch = optimus_runtime::build_dynamic_arrow_batch(&records_json, &field_names)?;
+    // Union every field across all records (sorted). Deriving the schema from
+    // `records[0]` alone silently dropped fields that appear only in later,
+    // differently-shaped documents.
+    let batch = optimus_runtime::build_arrow_record_batch(&summary.records)?;
 
     let out_file = fs::File::create(output)?;
     let mut writer = arrow::ipc::writer::FileWriter::try_new(out_file, &batch.schema())?;
@@ -90,7 +71,11 @@ pub fn batch_extract(input: &Path, output: &Path, cache: &Path) -> Result<()> {
 pub fn cache_list(cache: &Path) -> Result<()> {
     if let Ok(db) = optimus_router::LayoutDb::open(cache) {
         for id in db.list_layouts() {
-            println!("{}", id);
+            // Never echo ids that could not be joined into a path (e.g. a
+            // corrupted DB entry).
+            if optimus_router::is_valid_layout_id(&id) {
+                println!("{}", id);
+            }
         }
     } else {
         println!("No cache found at {}", cache.display());
@@ -111,6 +96,11 @@ pub fn cache_clear(cache: &Path) -> Result<()> {
 
 #[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn cache_delete(layout_id: &str, cache: &Path) -> Result<()> {
+    // Validate before joining into a path: an unvalidated id (e.g. `..\..\x`)
+    // would let `remove_dir_all` delete an arbitrary directory.
+    if !optimus_router::is_valid_layout_id(layout_id) {
+        anyhow::bail!("invalid layout id: {}", layout_id);
+    }
     if let Ok(db) = optimus_router::LayoutDb::open(cache) {
         let _ = db.remove(layout_id);
     }
@@ -166,11 +156,23 @@ pub fn ingest(input: &Path, cache: &Path) -> Result<()> {
             if !optimus_router::is_layout_cached_with_db(&layout_id, &db, cache) {
                 let graph = optimus_core::build_spatial_graph(spans);
                 let core_spans: Vec<_> = graph.nodes.iter().map(|n| n.span.clone()).collect();
-                let schema = optimus_agent::infer_schema(&core_spans);
+                let schema = optimus_agent::discover_schema_from_spans(&core_spans);
                 if optimus_agent::compile_extraction_logic(&layout_id, &graph, &schema, cache)
                     .is_ok()
                 {
-                    let _ = db.store(&layout_id, b"cached");
+                    // Store the actual module, not a placeholder: sled is the
+                    // repair source when a `.wasm` file goes missing, and a
+                    // placeholder would be written back as a corrupt module.
+                    match std::fs::read(cache.join(format!("{}.wasm", layout_id))) {
+                        Ok(bytes) => {
+                            let _ = db.store(&layout_id, &bytes);
+                        }
+                        Err(e) => eprintln!(
+                            "  WARN {}: compiled but wasm unreadable ({}); not stored in sled",
+                            optimus_agent::display_id(&layout_id),
+                            e
+                        ),
+                    }
                     new_layouts += 1;
                 }
             }
@@ -183,7 +185,17 @@ pub fn ingest(input: &Path, cache: &Path) -> Result<()> {
 
 pub fn status(cache: &Path) -> Result<()> {
     let db = optimus_router::LayoutDb::open(cache)?;
-    let layouts = db.list_layouts();
+    let all_layouts = db.list_layouts();
+    let total_in_db = all_layouts.len();
+    // Filter before joining ids into filesystem paths: an unvalidated id (e.g.
+    // `..\..\x`) must never be used for a cache lookup.
+    let layouts: Vec<String> = all_layouts
+        .into_iter()
+        .filter(|id| optimus_router::is_valid_layout_id(id))
+        .collect();
+    if layouts.len() != total_in_db {
+        eprintln!("Ignoring invalid layout ids in the cache DB");
+    }
     println!("Cache directory: {}", cache.display());
     println!("Total cached layouts: {}", layouts.len());
 
@@ -199,6 +211,9 @@ pub fn status(cache: &Path) -> Result<()> {
 pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
     use std::time::Instant;
 
+    if count == 0 {
+        return Err(anyhow::anyhow!("--count must be greater than 0"));
+    }
     let db = optimus_router::LayoutDb::open(cache)?;
     let layouts = db.list_layouts();
     if layouts.is_empty() {
@@ -211,38 +226,54 @@ pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
 
     for id in &layouts {
         let wasm_path = cache.join(format!("{}.wasm", id));
-        if let Ok(bytes) = std::fs::read(&wasm_path) {
-            let _ = host.precompile(id, &bytes);
-            wasm_modules.insert(id.clone(), bytes);
+        match std::fs::read(&wasm_path) {
+            Ok(bytes) => {
+                let _ = host.precompile(id, &bytes);
+                wasm_modules.insert(id.clone(), bytes);
+            }
+            Err(e) => eprintln!("  SKIP {}: cannot read wasm: {}", id, e),
         }
     }
+    if wasm_modules.is_empty() {
+        return Err(anyhow::anyhow!(
+            "No readable .wasm modules in cache. Run ingest/compile first."
+        ));
+    }
+    let bench_layouts: Vec<&String> = wasm_modules.keys().collect();
 
     eprintln!(
         "Benchmarking {} iterations across {} layouts...",
         count,
-        layouts.len()
+        bench_layouts.len()
     );
     let mut latencies = Vec::with_capacity(count);
+    let mut failures = 0usize;
     let start = Instant::now();
 
     for i in 0..count {
-        let idx = i % layouts.len();
-        let layout_id = &layouts[idx];
-        let bytes = &wasm_modules[layout_id];
+        let idx = i % bench_layouts.len();
+        let layout_id: &str = bench_layouts[idx];
+        let bytes: &[u8] = &wasm_modules[layout_id];
 
         let iter_start = Instant::now();
-        let _ = host.execute_extraction(layout_id, bytes, &flat_graph);
-        latencies.push(iter_start.elapsed().as_micros());
+        match host.execute_extraction(layout_id, bytes, &flat_graph) {
+            Ok(_) => latencies.push(iter_start.elapsed().as_micros()),
+            Err(_) => failures += 1,
+        }
+    }
+    if latencies.is_empty() {
+        return Err(anyhow::anyhow!("all {} benchmark runs failed", failures));
     }
 
     let total_time = start.elapsed();
     latencies.sort_unstable();
+    let n = latencies.len();
 
-    let p50 = latencies[count / 2];
-    let p95 = latencies[(count as f64 * 0.95) as usize];
-    let p99 = latencies[(count as f64 * 0.99) as usize];
-    let avg = latencies.iter().copied().sum::<u128>() as f64 / count as f64;
-    let docs_per_sec = count as f64 / total_time.as_secs_f64();
+    let p50 = latencies[n / 2];
+    let p95 = latencies[((n as f64 * 0.95) as usize).min(n - 1)];
+    let p99 = latencies[((n as f64 * 0.99) as usize).min(n - 1)];
+    let avg = latencies.iter().copied().sum::<u128>() as f64 / n as f64;
+    let docs_per_sec = n as f64 / total_time.as_secs_f64();
 
     println!("--- Benchmark Results ---");
     println!("Total time: {:.2?}", total_time);
@@ -251,6 +282,9 @@ pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
     println!("p50 Latency: {} µs", p50);
     println!("p95 Latency: {} µs", p95);
     println!("p99 Latency: {} µs", p99);
+    if failures > 0 {
+        println!("Failed runs: {} (excluded from latency stats)", failures);
+    }
 
     Ok(())
 }
@@ -296,7 +330,11 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                             println!("New PDF detected: {}", path.display());
                             match extract_single(&path, cache, "json") {
                                 Ok(_) => println!("Successfully extracted {}", path.display()),
-                                Err(e) => eprintln!("Failed to extract {}: {}", path.display(), e),
+                                Err(e) => {
+                                    eprintln!("Failed to extract {}: {}", path.display(), e);
+                                    // Allow a later event for this path to retry.
+                                    processed.remove(&path);
+                                }
                             }
                         }
                     }
@@ -314,7 +352,11 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                             println!("New PDF detected: {}", path.display());
                             match extract_single(&path, cache, "json") {
                                 Ok(_) => println!("Successfully extracted {}", path.display()),
-                                Err(e) => eprintln!("Failed to extract {}: {}", path.display(), e),
+                                Err(e) => {
+                                    eprintln!("Failed to extract {}: {}", path.display(), e);
+                                    // Allow a later event for this path to retry.
+                                    processed.remove(&path);
+                                }
                             }
                         }
                     }

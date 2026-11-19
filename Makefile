@@ -45,7 +45,7 @@ RST  := $(ESC)[0m
 	build build-release build-frontend build-cli \
 	check check-all check-rust check-frontend clippy \
 	test test-all test-unit test-integration test-bench eval fuzz \
-	dev dev-ui dev-frontend \
+	dev dev-ui dev-frontend design \
 	run run-cli run-ui \
 	cli-extract cli-batch cli-ingest cli-status cli-benchmark \
 	cli-watch cli-grid cli-cache-list cli-cache-clear \
@@ -110,8 +110,14 @@ install-all: install-rust install-frontend ## Full setup from scratch
 build: ## Build entire workspace (debug)
 	$(CARGO) build --workspace
 
-build-release: ## Build entire workspace (release, optimized)
-	$(CARGO) build --workspace --release
+# Build every crate except the Tauri app, then build the app with the
+# `custom-protocol` feature so tauri sets dev=false and serves the embedded
+# ../dist assets. Without it the release .exe points at devUrl
+# (http://localhost:5173) and shows ERR_CONNECTION_REFUSED. See src-tauri/Cargo.toml.
+build-release: build-frontend ## Build entire workspace (release, optimized; app embeds fresh frontend)
+	$(CARGO) build --workspace --exclude optimus-app --release
+	$(CARGO) build -p optimus-app --release --features custom-protocol
+	@echo "$(GRN)*$(RST) Release binaries ready (frontend embedded in optimus-app.exe)"
 
 build-frontend: ## Build frontend bundle only
 	$(BUN) run build
@@ -127,8 +133,11 @@ check: check-rust check-frontend ## Quick check: compile + typecheck (no binarie
 check-rust: ## Cargo check all crates
 	$(CARGO) check --workspace
 
+# Use bunx (the project's package manager), not npx: on a clean machine npx may
+# resolve to the unrelated npm `tsc` stub and fail with
+# "This is not the tsc command you are looking for". Mirrors CI.
 check-frontend: ## TypeScript type check
-	npx tsc --noEmit
+	$(BUN)x tsc --noEmit
 
 check-all: clippy check-frontend ## Thorough check: clippy + tsc
 
@@ -180,6 +189,9 @@ dev-ui: ## Start Tauri dev server (Rust + frontend HMR)
 
 dev-frontend: ## Start Vite dev server only (no Rust backend)
 	$(BUN) run dev
+
+design: ## Serve the GUI design sandbox with live reload (design/)
+	$(BUN) tools/design-dev.ts
 
 # -------------------------------------------------------------------
 # RUN

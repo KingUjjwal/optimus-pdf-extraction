@@ -1,10 +1,12 @@
 use optimus_agent::{
-    compile_extraction_logic_sync_with_flat_graph,
+    compile_extraction_logic_sync_with_config,
+    compile_extraction_logic_sync_with_flat_graph_and_config,
     compiler::{compile_extraction_logic_with_flat_graph, LayoutManifest},
-    CompilationConfig, CostTracker, LlmCallHistory, LlmCallRecord,
+    CostTracker, LlmCallHistory, LlmCallRecord, OptimusConfig,
 };
 use optimus_core::{build_spatial_graph, TextSpan};
-use tauri::{AppHandle, Emitter};
+use std::path::Path;
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::emit_event;
 use super::types::CompileResult;
@@ -46,14 +48,29 @@ pub async fn compile_module_command(
             }),
         );
 
-        let wasm = compile_extraction_logic_sync_with_flat_graph(
-            &layout_id,
-            &graph,
-            flat_graph.as_deref(),
-            &schema,
-            &cache_path,
-        )
-        .map_err(|e| {
+        // Honour `[compilation]` from optimus.toml; `CompilationConfig::default()`
+        // silently ignored it and used the built-in retry/cost limits.
+        let config = OptimusConfig::from_file(Path::new("optimus.toml")).compilation;
+        // Reuse the flat graph already serialized during ingest when present;
+        // otherwise the config-aware wrapper serializes it here.
+        let compiled = match flat_graph.as_deref() {
+            Some(flat) => compile_extraction_logic_sync_with_flat_graph_and_config(
+                &layout_id,
+                &graph,
+                Some(flat),
+                &schema,
+                &cache_path,
+                &config,
+            ),
+            None => compile_extraction_logic_sync_with_config(
+                &layout_id,
+                &graph,
+                &schema,
+                &cache_path,
+                &config,
+            ),
+        };
+        let wasm = compiled.map_err(|e| {
             emit_event(
                 &app_clone,
                 "pipeline:compile-attempt",
@@ -86,6 +103,13 @@ pub async fn compile_module_command(
                 "duration_ms": t0.elapsed().as_millis()
             }),
         );
+
+        // A recompile may change the module for an existing layout id; drop the
+        // cached module so the new bytes are used.
+        app_clone
+            .state::<crate::state::AppState>()
+            .host
+            .invalidate(&layout_id);
 
         Ok(format!("Module compiled: {} bytes", wasm.len()))
     })
@@ -140,7 +164,8 @@ pub async fn compile_module_llm_command(
     });
 
     let provider = get_llm_provider_with_cache_dir(&cache_path);
-    let config = CompilationConfig::default();
+    // Honour `[compilation]` from optimus.toml for both the LLM and offline paths.
+    let config = OptimusConfig::from_file(Path::new("optimus.toml")).compilation;
     let mut cost_tracker = CostTracker::default();
 
     let wasm = match provider {
@@ -177,7 +202,7 @@ pub async fn compile_module_llm_command(
                 flat_graph.as_deref(),
                 &schema,
                 &cache_path,
-                &CompilationConfig::default(),
+                &config,
                 None,
                 &mut tracker,
                 None,
@@ -187,6 +212,12 @@ pub async fn compile_module_llm_command(
             .map_err(|e| format!("offline compile: {}", e))?
         }
     };
+
+    // A recompile may change the module for an existing layout id; drop the
+    // cached module so the new bytes are used.
+    app.state::<crate::state::AppState>()
+        .host
+        .invalidate(&layout_id);
 
     let token_usage = cost_tracker
         .per_layout

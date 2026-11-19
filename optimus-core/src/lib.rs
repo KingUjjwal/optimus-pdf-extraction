@@ -130,9 +130,19 @@ pub fn ingest_pdf<P: AsRef<Path>>(path: P) -> Result<Mmap> {
     Ok(mmap)
 }
 
+/// Vertical gap inserted between stacked pages: the next page's top sits this
+/// far below the previous page so neighbouring pages never share a row/band.
+const PAGE_STACK_GAP: f32 = 50.0;
+
 /// Extracts text spans from a PDF file.
 /// Opens the PDF and uses pdf_oxide to extract text spans.
 /// Falls back to mock spans with a logged warning when pdf_oxide fails or returns empty.
+///
+/// Pages are stacked into one y-up coordinate space: page 1 keeps the raw PDF
+/// coordinates (`offset_y = 0`), and each later page is placed *below* the
+/// previous page's MediaBox plus `PAGE_STACK_GAP`. The grid renderer maps
+/// larger y to rows nearer the top, so descending y is reading order across
+/// the whole document. Pages with no text still consume their MediaBox height.
 #[tracing::instrument(level = "info", skip_all, fields(path = %path.as_ref().display()))]
 pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
     // Classify missing/unopenable files as `PdfOpenFailed` (distinct from a
@@ -146,42 +156,54 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
             let page_count = doc
                 .page_count()
                 .map_err(|e| ExtractionError::PdfParseFailed(e.to_string()))?;
-            let mut page_offset_y = 0.0f32;
+            // Top edge of the next page to stack. Page 1 is anchored at y=0;
+            // every later page is shifted down by its own height plus the gap.
+            let mut next_top = -PAGE_STACK_GAP;
             for page_num in 0..page_count {
-                if let Ok(raw_spans) = doc.extract_spans(page_num) {
-                    let mut page_top = f32::MAX;
-                    let mut page_bottom = 0.0f32;
-                    for s in &raw_spans {
-                        let top = s.bbox.top();
-                        let bottom = s.bbox.bottom();
-                        if top < page_top {
-                            page_top = top;
-                        }
-                        if bottom > page_bottom {
-                            page_bottom = bottom;
-                        }
-                    }
-                    let page_h = if page_top < f32::MAX {
-                        page_bottom - page_top
-                    } else {
-                        0.0
-                    };
-                    for s in &raw_spans {
-                        spans.push(TextSpan {
-                            text: s.text.clone(),
-                            x0: s.bbox.left(),
-                            y0: s.bbox.top() + page_offset_y,
-                            x1: s.bbox.right(),
-                            y1: s.bbox.bottom() + page_offset_y,
-                            page: Some((page_num + 1) as u32),
-                            font_size: s.font_size,
-                            is_bold: s.font_weight.is_bold(),
-                            is_italic: s.is_italic,
-                        });
-                    }
-                    if page_h > 0.0 {
-                        page_offset_y += page_h + 50.0;
-                    }
+                let raw_spans = doc.extract_spans(page_num).unwrap_or_default();
+
+                // The real page height makes blank/sparse pages occupy a full
+                // slot so a later page can never overlap them. Fall back to the
+                // extracted content's vertical extent when the MediaBox is
+                // unavailable (pdf_oxide `bbox.top()` is the lower y in these
+                // y-up PDF coordinates and `bbox.bottom()` the upper y).
+                let mut content_min_y = f32::MAX;
+                let mut content_max_y = -f32::MAX;
+                for s in &raw_spans {
+                    content_min_y = content_min_y.min(s.bbox.top());
+                    content_max_y = content_max_y.max(s.bbox.bottom());
+                }
+                let content_height = if content_min_y <= content_max_y {
+                    (content_max_y - content_min_y).max(0.0)
+                } else {
+                    0.0
+                };
+                let page_height = doc
+                    .get_page_media_box(page_num)
+                    .ok()
+                    .map(|(_, lly, _, ury)| (ury - lly).abs())
+                    .filter(|h| *h > 0.0)
+                    .unwrap_or(content_height);
+
+                let offset_y = if page_num == 0 {
+                    0.0
+                } else {
+                    next_top - page_height
+                };
+                next_top = offset_y - PAGE_STACK_GAP;
+
+                for s in &raw_spans {
+                    spans.push(TextSpan {
+                        text: s.text.clone(),
+                        x0: s.bbox.left(),
+                        y0: s.bbox.top() + offset_y,
+                        x1: s.bbox.right(),
+                        y1: s.bbox.bottom() + offset_y,
+                        page: Some((page_num + 1) as u32),
+                        font_size: s.font_size,
+                        is_bold: s.font_weight.is_bold(),
+                        is_italic: s.is_italic,
+                    });
                 }
             }
             if spans.is_empty() {
@@ -487,22 +509,48 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
 
     let tolerance = 5.0;
 
+    /// Direction of a neighbour probe. Used to reject candidates that merely
+    /// brush the corridor: a `right` neighbour must overlap the source
+    /// vertically and sit to its right, otherwise a value on the next line can
+    /// be closer in the centre-distance metric (e.g. Date's value being chosen
+    /// as Invoice Number's right neighbour).
+    #[derive(Clone, Copy)]
+    enum NeighborDir {
+        Top,
+        Bottom,
+        Left,
+        Right,
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn find_nearest_in_corridor(
         spans: &[TextSpan],
         rtree: &RTree<RTreeSpan>,
         src_idx: usize,
         cx: f32,
         cy: f32,
+        dir: NeighborDir,
         envelope_min: [f32; 2],
         envelope_max: [f32; 2],
     ) -> Option<SpatialNeighbor> {
         let envelope = AABB::from_corners(envelope_min, envelope_max);
-        let candidates = rtree.locate_in_envelope(&envelope);
+        // `locate_in_envelope` only returns elements fully *contained* in the
+        // query. A value wider than its label ("Bill To:" + "Acme Corp") or a
+        // taller neighbour would then never be found. The corridor is a probe,
+        // not a container, so ask for intersections and then filter by
+        // direction below.
+        let candidates = rtree.locate_in_envelope_intersecting(&envelope);
+        let src = &spans[src_idx];
         // Track the winner by index and compare squared distances (no sqrt in
         // the loop). The text is resolved lazily from the node index, so no
         // String is cloned here.
         let mut best_index: Option<usize> = None;
-        let mut min_dist_sq = f32::MAX;
+        // Rank by the probe axis first (vertical distance for top/bottom,
+        // horizontal for left/right), then by full centre distance as a tie
+        // break. Raw centre distance let a short heading beat a wide body line
+        // directly below a label.
+        let mut best_primary = f32::MAX;
+        let mut best_dist_sq = f32::MAX;
         for cand in candidates {
             if cand.index == src_idx {
                 continue;
@@ -510,15 +558,31 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
             let o_span = &spans[cand.index];
             let o_cx = (o_span.x0 + o_span.x1) / 2.0;
             let o_cy = (o_span.y0 + o_span.y1) / 2.0;
+            let in_direction = match dir {
+                // Above/below: the spans must share a horizontal band.
+                NeighborDir::Top => o_cy > cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
+                NeighborDir::Bottom => o_cy < cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
+                // Left/right: the spans must share a vertical band (same line).
+                NeighborDir::Left => o_cx < cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
+                NeighborDir::Right => o_cx > cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
+            };
+            if !in_direction {
+                continue;
+            }
+            let primary = match dir {
+                NeighborDir::Top | NeighborDir::Bottom => (o_cy - cy).abs(),
+                NeighborDir::Left | NeighborDir::Right => (o_cx - cx).abs(),
+            };
             let dist_sq = (o_cx - cx).powi(2) + (o_cy - cy).powi(2);
-            if dist_sq < min_dist_sq {
-                min_dist_sq = dist_sq;
+            if primary < best_primary || (primary == best_primary && dist_sq < best_dist_sq) {
+                best_primary = primary;
+                best_dist_sq = dist_sq;
                 best_index = Some(cand.index);
             }
         }
         best_index.map(|index| SpatialNeighbor {
             index,
-            distance: min_dist_sq.sqrt(),
+            distance: best_dist_sq.sqrt(),
         })
     }
 
@@ -532,6 +596,7 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
             i,
             cx,
             cy,
+            NeighborDir::Top,
             [span.x0 - tolerance, span.y1],
             [span.x1 + tolerance, f32::MAX],
         );
@@ -541,6 +606,7 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
             i,
             cx,
             cy,
+            NeighborDir::Bottom,
             [span.x0 - tolerance, -f32::MAX],
             [span.x1 + tolerance, span.y0],
         );
@@ -550,6 +616,7 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
             i,
             cx,
             cy,
+            NeighborDir::Left,
             [-f32::MAX, span.y0 - tolerance],
             [span.x0, span.y1 + tolerance],
         );
@@ -559,6 +626,7 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
             i,
             cx,
             cy,
+            NeighborDir::Right,
             [span.x1, span.y0 - tolerance],
             [f32::MAX, span.y1 + tolerance],
         );
@@ -603,8 +671,26 @@ pub enum GridFormat {
     MarkdownTable,
 }
 
+/// Hard caps on grid allocation. Span coordinates come from untrusted PDFs:
+/// a corrupt document with huge extents or a zero bucket must never trigger an
+/// unbounded allocation (or a division by zero). When the raw dimensions
+/// exceed these caps the buckets are grown proportionally, so the returned
+/// grid is coarser but bounded and still covers the whole document.
+const MAX_GRID_COLS: usize = 4096;
+const MAX_GRID_ROWS: usize = 8192;
+const MAX_GRID_CELLS: usize = 8_000_000;
+
+/// Number of cells along one axis for a finite extent and a positive bucket.
+fn grid_dimension(extent: f64, bucket: f64) -> usize {
+    let bucket = bucket.max(f64::MIN_POSITIVE);
+    ((extent / bucket).ceil() as usize).saturating_add(1)
+}
+
 /// Generates a lightweight 2D ASCII/Markdown grid of the document.
 /// Rounds span coordinates to the nearest bucket pixels and formats it into lines of text.
+///
+/// Buckets are clamped to at least 1 and the allocation is capped (see
+/// `MAX_GRID_*`); spans with non-finite coordinates are ignored.
 #[tracing::instrument(level = "debug", skip(spans), fields(span_count = spans.len()))]
 pub fn generate_ascii_grid_with_config(
     spans: &[TextSpan],
@@ -619,33 +705,79 @@ pub fn generate_ascii_grid_with_config(
     let mut max_x = -f32::MAX;
     let mut min_y = f32::MAX;
     let mut max_y = -f32::MAX;
+    let mut has_finite_span = false;
 
     for span in spans {
-        if span.x0 < min_x {
-            min_x = span.x0;
+        // document-controlled coordinates: never let NaN/inf poison the
+        // extents or the per-span cell placement below.
+        if !(span.x0.is_finite()
+            && span.x1.is_finite()
+            && span.y0.is_finite()
+            && span.y1.is_finite())
+        {
+            continue;
         }
-        if span.x1 > max_x {
-            max_x = span.x1;
-        }
-        if span.y0 < min_y {
-            min_y = span.y0;
-        }
-        if span.y1 > max_y {
-            max_y = span.y1;
-        }
+        has_finite_span = true;
+        min_x = min_x.min(span.x0);
+        max_x = max_x.max(span.x1);
+        min_y = min_y.min(span.y0);
+        max_y = max_y.max(span.y1);
     }
 
-    let char_width = config.x_bucket as f32;
-    let char_height = config.y_bucket as f32;
+    if !has_finite_span {
+        return String::new();
+    }
 
-    let cols = ((max_x - min_x) / char_width).ceil() as usize + 1;
-    let rows = ((max_y - min_y) / char_height).ceil() as usize + 1;
+    // f64 extents: huge-but-finite f32 corners can overflow when subtracted.
+    let extent_x = (max_x as f64 - min_x as f64).abs();
+    let extent_y = (max_y as f64 - min_y as f64).abs();
+    let mut char_width = config.x_bucket.max(1) as f32;
+    let mut char_height = config.y_bucket.max(1) as f32;
+
+    let mut cols = grid_dimension(extent_x, char_width as f64);
+    let mut rows = grid_dimension(extent_y, char_height as f64);
+
+    // Grow the offending axis' bucket just enough for the dimension cap. The
+    // extent still fits (1e38 / 4095 is representable), so no overflow/inf.
+    if cols > MAX_GRID_COLS {
+        char_width = (extent_x / (MAX_GRID_COLS - 1) as f64).max(char_width as f64) as f32;
+        cols = grid_dimension(extent_x, char_width as f64).min(MAX_GRID_COLS);
+    }
+    if rows > MAX_GRID_ROWS {
+        char_height = (extent_y / (MAX_GRID_ROWS - 1) as f64).max(char_height as f64) as f32;
+        rows = grid_dimension(extent_y, char_height as f64).min(MAX_GRID_ROWS);
+    }
+
+    // Total-cell budget: scale both buckets by sqrt(overage) and re-derive.
+    if cols.saturating_mul(rows) > MAX_GRID_CELLS {
+        let scale = ((cols as f64 * rows as f64) / MAX_GRID_CELLS as f64).sqrt();
+        char_width = (char_width as f64 * scale) as f32;
+        char_height = (char_height as f64 * scale) as f32;
+        cols = grid_dimension(extent_x, char_width as f64).min(MAX_GRID_COLS);
+        rows = grid_dimension(extent_y, char_height as f64).min(MAX_GRID_ROWS);
+        // f32 rounding on the scaled buckets can leave the product a hair
+        // above budget; trim rows for a hard allocation cap.
+        let max_rows_for_cols = (MAX_GRID_CELLS / cols.max(1)).max(1);
+        rows = rows.min(max_rows_for_cols);
+    }
 
     let mut grid = vec![vec![' '; cols]; rows];
 
     for span in spans {
-        let col = ((span.x0 - min_x) / char_width).floor() as isize;
-        let row = ((max_y - span.y1) / char_height).floor() as isize;
+        if !(span.x0.is_finite()
+            && span.x1.is_finite()
+            && span.y0.is_finite()
+            && span.y1.is_finite())
+        {
+            continue;
+        }
+        let col_f = (span.x0 - min_x) / char_width;
+        let row_f = (max_y - span.y1) / char_height;
+        if !col_f.is_finite() || !row_f.is_finite() {
+            continue;
+        }
+        let col = col_f.floor() as isize;
+        let row = row_f.floor() as isize;
 
         if col >= 0 && (col as usize) < cols && row >= 0 && (row as usize) < rows {
             let r = row as usize;
@@ -812,6 +944,26 @@ mod tests {
         let bot_neigh = invoice_node.nearest_bottom.as_ref().unwrap();
         assert_eq!(graph.nodes[bot_neigh.index].span.text, "Invoice Number:");
 
+        // A wider neighbour below a narrower label must still be found: the
+        // corridor query must intersect, not require containment.
+        let bill_to = graph
+            .nodes
+            .iter()
+            .find(|n| n.span.text == "Bill To:")
+            .unwrap();
+        let below = bill_to.nearest_bottom.as_ref().unwrap();
+        assert_eq!(graph.nodes[below.index].span.text, "Acme Corp");
+
+        // Intersection alone is not enough: a value on the next line must not
+        // win a right-neighbour probe just because its centre is closer.
+        let inv_label = graph
+            .nodes
+            .iter()
+            .find(|n| n.span.text == "Invoice Number:")
+            .unwrap();
+        let right = inv_label.nearest_right.as_ref().unwrap();
+        assert_eq!(graph.nodes[right.index].span.text, "INV-2026-001");
+
         // Verify ascii grid generation doesn't crash and has text in it
         let grid = generate_ascii_grid(&spans);
         assert!(grid.contains("INVOICE"));
@@ -853,6 +1005,93 @@ mod tests {
     fn test_empty_spans_grid() {
         let grid = generate_ascii_grid(&[]);
         assert!(grid.is_empty());
+    }
+
+    #[test]
+    fn test_grid_zero_buckets_do_not_panic() {
+        // A zero bucket used to divide by zero (inf cols, overflow/OOM).
+        let spans = get_mock_spans();
+        let config = GridConfig {
+            x_bucket: 0,
+            y_bucket: 0,
+            include_font_size: false,
+        };
+        let grid = generate_ascii_grid_with_config(&spans, config, GridFormat::Ascii);
+        assert!(!grid.is_empty());
+        assert!(grid.contains("INVOICE"));
+    }
+
+    #[test]
+    fn test_grid_absurd_coordinates_are_bounded() {
+        // Corrupt extents must produce a capped grid, not an OOM/abort.
+        let mut spans = get_mock_spans();
+        spans.push(TextSpan {
+            text: "FAR_LEFT".to_string(),
+            x0: -1e30,
+            y0: -1e30,
+            x1: -1e30,
+            y1: -1e30,
+            ..Default::default()
+        });
+        spans.push(TextSpan {
+            text: "FAR_RIGHT".to_string(),
+            x0: 1e30,
+            y0: 1e30,
+            x1: 1e30,
+            y1: 1e30,
+            ..Default::default()
+        });
+
+        let start = std::time::Instant::now();
+        let grid =
+            generate_ascii_grid_with_config(&spans, GridConfig::default(), GridFormat::Ascii);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "bounded grid took {:?}",
+            start.elapsed()
+        );
+        assert!(grid.lines().count() <= MAX_GRID_ROWS);
+        assert!(
+            grid.chars().count() <= MAX_GRID_CELLS + MAX_GRID_ROWS,
+            "grid exceeded the allocation budget: {} chars",
+            grid.chars().count()
+        );
+    }
+
+    #[test]
+    fn test_grid_non_finite_spans_ignored() {
+        let nan_span = TextSpan {
+            text: "NAN_TEXT".to_string(),
+            x0: f32::NAN,
+            y0: 0.0,
+            x1: f32::NAN,
+            y1: 10.0,
+            ..Default::default()
+        };
+        let inf_span = TextSpan {
+            text: "INF_TEXT".to_string(),
+            x0: f32::INFINITY,
+            y0: 0.0,
+            x1: f32::INFINITY,
+            y1: 10.0,
+            ..Default::default()
+        };
+        let good_span = TextSpan {
+            text: "GOOD".to_string(),
+            x0: 0.0,
+            y0: 0.0,
+            x1: 40.0,
+            y1: 10.0,
+            ..Default::default()
+        };
+
+        let grid = generate_ascii_grid(&[nan_span.clone(), inf_span, good_span]);
+        assert!(grid.contains("GOOD"));
+        assert!(!grid.contains("NAN_TEXT"));
+        assert!(!grid.contains("INF_TEXT"));
+
+        // A document consisting only of hostile coordinates yields no grid.
+        assert!(generate_ascii_grid(&[nan_span]).is_empty());
     }
 
     #[test]

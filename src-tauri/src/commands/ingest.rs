@@ -69,7 +69,10 @@ pub async fn ingest_command(
             serde_json::json!({"path": &path}),
         );
 
-        let classification = detect_pdf_type(&path).unwrap_or_default();
+        let classification = detect_pdf_type(&path).unwrap_or_else(|e| {
+            log::warn!("PDF classification failed for {}: {}", path, e);
+            Default::default()
+        });
         emit_event(
             &app_clone,
             "pipeline:classify-done",
@@ -129,7 +132,7 @@ pub async fn ingest_command(
             }),
         );
 
-        let graph = build_spatial_graph(spans.clone());
+        let graph = build_spatial_graph(&spans);
         let flat_graph = serialize_flat_graph(&graph);
         let core_spans: Vec<_> = graph.nodes.iter().map(|n| n.span.clone()).collect();
 
@@ -175,7 +178,15 @@ pub async fn ingest_command(
         if let Err(e) = std::fs::create_dir_all(&cache_path) {
             log::warn!("Failed to create directory {:?}: {}", cache_path, e);
         }
-        let is_cached = is_layout_cached(&layout_id, &cache_path);
+        // A cached layout is only usable when the module file is present and
+        // non-empty; `is_layout_cached` can also report a sled-only hit (legacy
+        // placeholder or a lost file), which would fail at extraction time.
+        let wasm_ready = std::fs::metadata(cache_path.join(format!("{}.wasm", layout_id)))
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let is_cached = wasm_ready
+            && is_layout_cached(&layout_id, &cache_path)
+            && optimus_agent::manifest_cache_current(&layout_id, &cache_path);
 
         emit_event(
             &app_clone,

@@ -9,10 +9,41 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
 }
 
-/// Exponential backoff: 500ms, 1s, 2s, ... capped at 8s.
+/// Exponential backoff with ±20% jitter: 500ms, 1s, 2s, ... capped at 8s.
+/// Jitter stops a batch of parallel documents from retrying in lockstep.
 fn retry_backoff(attempt: u32) -> Duration {
-    let ms = 500u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
-    Duration::from_millis(ms.min(8_000))
+    let base = 500u64
+        .saturating_mul(1u64 << attempt.saturating_sub(1).min(4))
+        .min(8_000);
+    let jitter = base / 5;
+    if jitter == 0 {
+        return Duration::from_millis(base);
+    }
+    let offset = pseudo_random() % (jitter * 2 + 1);
+    Duration::from_millis(base - jitter + offset)
+}
+
+/// Dependency-free splitmix64 — enough entropy to decorrelate retry jitter.
+fn pseudo_random() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut x = STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Honour a server-provided `Retry-After` (seconds form), capped so a hostile
+/// or buggy value cannot stall the compile loop indefinitely.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let secs = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(secs.min(60)))
 }
 
 #[derive(Debug, Serialize)]
@@ -138,7 +169,8 @@ impl ProviderBase {
                     if attempt >= max_attempts {
                         return Ok(resp);
                     }
-                    let delay = retry_backoff(attempt);
+                    let delay =
+                        retry_after(resp.headers()).unwrap_or_else(|| retry_backoff(attempt));
                     tracing::warn!(
                         "LLM request got {} (attempt {}/{}), retrying in {:?}",
                         resp.status(),
@@ -174,10 +206,21 @@ impl ProviderBase {
         (ascii / 4) + (cjk / 2)
     }
 
+    /// Converts token usage to cents, rounding **up** (a conservative upper
+    /// bound). Rounding to nearest meant any call cheaper than half a cent
+    /// recorded 0, so the per-layout budget could never trigger. The result is
+    /// saturated at `u32::MAX` rather than wrapping on absurd usage/pricing.
     fn compute_cost(&self, input_tokens: usize, output_tokens: usize) -> u32 {
         let input_cost = (input_tokens as f64 / 1_000_000.0) * self.input_cost_per_1m;
         let output_cost = (output_tokens as f64 / 1_000_000.0) * self.output_cost_per_1m;
-        ((input_cost + output_cost) * 100.0).round() as u32
+        let cents = ((input_cost + output_cost) * 100.0).ceil();
+        if cents.is_nan() || cents <= 0.0 {
+            // Zero usage (and nonsense negative/NaN pricing) costs nothing.
+            return 0;
+        }
+        // `f64 -> u32` casts saturate, but clamp explicitly so the intent is
+        // obvious and independent of cast semantics.
+        cents.min(u32::MAX as f64) as u32
     }
 
     fn fallback_usage(&self, system: &str, user: &str, response: &str) -> TokenUsage {
@@ -419,7 +462,13 @@ impl LlmProvider for AnthropicProvider {
 
 #[tracing::instrument(skip_all)]
 pub fn create_provider(config: &LlmConfig) -> Option<Box<dyn LlmProvider>> {
-    if config.provider_enabled {
+    // `provider_enabled` alone is not enough: an enabled provider with a missing
+    // or blank API key produces guaranteed 401s on every call. Require a real key.
+    let has_api_key = config
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+    if config.provider_enabled && has_api_key {
         if config.base_url.contains("anthropic.com") {
             Some(Box::new(AnthropicProvider::new(config)))
         } else {
@@ -427,5 +476,57 @@ pub fn create_provider(config: &LlmConfig) -> Option<Box<dyn LlmProvider>> {
         }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_costs(input: f64, output: f64) -> LlmConfig {
+        LlmConfig {
+            api_key: Some("test-key".into()),
+            provider_enabled: true,
+            input_cost_per_1m: input,
+            output_cost_per_1m: output,
+            ..LlmConfig::default()
+        }
+    }
+
+    #[test]
+    fn compute_cost_rounds_up_and_charges_tiny_calls() {
+        // $0.15 / 1M tokens: one token is a tiny fraction of a cent. Nearest
+        // rounding recorded 0, letting the per-layout budget run forever.
+        let base = ProviderBase::new(&config_with_costs(0.15, 0.60));
+        assert_eq!(base.compute_cost(1, 0), 1);
+        assert_eq!(base.compute_cost(0, 1), 1);
+        // Zero usage still costs zero.
+        assert_eq!(base.compute_cost(0, 0), 0);
+    }
+
+    #[test]
+    fn compute_cost_saturates_instead_of_wrapping() {
+        let base = ProviderBase::new(&config_with_costs(f64::MAX, f64::MAX));
+        assert_eq!(base.compute_cost(usize::MAX, usize::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn create_provider_requires_enabled_non_empty_key() {
+        let mut cfg = config_with_costs(0.15, 0.60);
+
+        cfg.api_key = Some("   ".into());
+        assert!(create_provider(&cfg).is_none(), "blank key must not enable");
+
+        cfg.api_key = None;
+        assert!(
+            create_provider(&cfg).is_none(),
+            "missing key must not enable"
+        );
+
+        cfg.api_key = Some("sk-test".into());
+        assert!(create_provider(&cfg).is_some());
+
+        cfg.provider_enabled = false;
+        assert!(create_provider(&cfg).is_none(), "disabled must not enable");
     }
 }

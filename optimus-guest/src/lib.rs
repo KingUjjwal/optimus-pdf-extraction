@@ -216,9 +216,17 @@ pub fn emit_json_typed_with_confidence(
         json.push_str(&escape_json(level));
         json.push('"');
     }
-    json.push_str("}, ");
-    let body = build_json_typed(fields);
-    json.push_str(body.trim_start_matches('{'));
+    // Close the `_confidence` object. The outer object stays open only when
+    // there are fields to append; appending `build_json_typed(&[])` ("{}")
+    // minus its leading brace used to produce `{"_confidence":{}, }`.
+    json.push('}');
+    if !fields.is_empty() {
+        let body = build_json_typed(fields);
+        json.push_str(", ");
+        json.push_str(body.trim_start_matches('{'));
+    } else {
+        json.push('}');
+    }
     let bytes = json.as_bytes();
     let len = bytes.len() as u32;
     let mut out = Vec::with_capacity(4 + bytes.len());
@@ -234,11 +242,12 @@ pub fn find_header<'a>(graph: &'a [FlatGraphLine], label: &str) -> Option<&'a Fl
 }
 
 /// Groups lines strictly below `above_y` into rows by y-center band tolerance.
-/// Rows are returned top-to-bottom (ascending y). A row is a set of spans sharing
-/// roughly the same vertical position — i.e. one physical table line.
+/// Coordinates are y-up, so "below" means a *smaller* y than `above_y`.
+/// Rows are returned top-to-bottom (descending y). A row is a set of spans
+/// sharing roughly the same vertical position — i.e. one physical table line.
 pub fn rows_below(graph: &[FlatGraphLine], above_y: f32, y_tol: f32) -> Vec<Vec<&FlatGraphLine>> {
-    let mut below: Vec<&FlatGraphLine> = graph.iter().filter(|l| l.y0 > above_y).collect();
-    below.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut below: Vec<&FlatGraphLine> = graph.iter().filter(|l| l.y0 < above_y).collect();
+    below.sort_by(|a, b| b.y0.partial_cmp(&a.y0).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut rows: Vec<Vec<&FlatGraphLine>> = Vec::new();
     let mut cur: Vec<&FlatGraphLine> = Vec::new();
@@ -263,9 +272,10 @@ pub fn rows_below(graph: &[FlatGraphLine], above_y: f32, y_tol: f32) -> Vec<Vec<
 
 /// Finds transaction rows page-independently by anchoring on date-like cells.
 /// Every line whose text looks like a `DD-MMM-YYYY` date starts a row; the row is
-/// the set of lines sharing its vertical band. Rows are returned in reading order:
-/// page order (pages accumulate y offsets, so ascending y0), top-first within each
-/// page (y grows upward on a page, so within-page rows are reversed).
+/// the set of lines sharing its vertical band. Pages are stacked downward by
+/// `optimus-core::extract_spans` in one y-up coordinate space, so reading order
+/// is descending y: rows come out top-to-bottom across all pages (largest y
+/// first), regardless of page count.
 pub fn find_transaction_rows(graph: &[FlatGraphLine], y_tol: f32) -> Vec<Vec<&FlatGraphLine>> {
     let mut bands: Vec<f32> = Vec::new();
     let mut rows: Vec<Vec<&FlatGraphLine>> = Vec::new();
@@ -284,25 +294,11 @@ pub fn find_transaction_rows(graph: &[FlatGraphLine], y_tol: f32) -> Vec<Vec<&Fl
         rows.push(row);
     }
     rows.sort_by(|a, b| {
-        a[0].y0
-            .partial_cmp(&b[0].y0)
+        b[0].y0
+            .partial_cmp(&a[0].y0)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut out: Vec<Vec<&FlatGraphLine>> = Vec::new();
-    let mut page: Vec<Vec<&FlatGraphLine>> = Vec::new();
-    let mut prev_y = f32::MIN;
-    for row in rows {
-        if !page.is_empty() && (row[0].y0 - prev_y).abs() > 100.0 {
-            page.reverse();
-            out.extend(page.iter().cloned());
-            page.clear();
-        }
-        prev_y = row[0].y0;
-        page.push(row);
-    }
-    page.reverse();
-    out.extend(page);
-    out
+    rows
 }
 
 /// Picks the cell in `row` whose x-center is closest to `header`'s x-center.
@@ -340,21 +336,49 @@ pub fn row_to_object(
     obj
 }
 
-/// True when a cell looks like a `DD-MMM-YYYY` transaction date.
+/// True when a cell looks like a transaction date. Accepts `DD-MMM-YYYY` plus
+/// separator variants (`/`, `.`, space) and the compact `DDMMMYYYY` form.
 pub fn looks_like_date(s: &str) -> bool {
     let s = s.trim();
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 {
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() && i < 2 && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
         return false;
     }
-    let (d, m, y) = (parts[0], parts[1], parts[2]);
-    d.len() <= 2
-        && !d.is_empty()
-        && d.chars().all(|c| c.is_numeric())
-        && m.len() == 3
-        && m.chars().all(|c| c.is_alphabetic())
-        && y.len() == 4
-        && y.chars().all(|c| c.is_numeric())
+    let mut rest = &s[i..];
+    rest = strip_date_sep(rest);
+    let month = match rest.get(..3) {
+        Some(m) => m,
+        None => return false,
+    };
+    if !is_month_abbrev(month) {
+        return false;
+    }
+    rest = match rest.get(3..) {
+        Some(r) => r,
+        None => return false,
+    };
+    rest = strip_date_sep(rest);
+    rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strips one leading date separator (`-`, `/`, `.`, space), if present.
+fn strip_date_sep(s: &str) -> &str {
+    match s.as_bytes().first() {
+        Some(b'-') | Some(b'/') | Some(b'.') | Some(b' ') => &s[1..],
+        _ => s,
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn is_month_abbrev(m: &str) -> bool {
+    m.len() == 3 && MONTHS.iter().any(|x| m.eq_ignore_ascii_case(x))
 }
 
 /// ASCII-case-insensitive `starts_with` without allocating a lowercased copy.
@@ -377,6 +401,14 @@ pub fn find_label_value(graph: &[FlatGraphLine], label: &str) -> Option<String> 
     for l in graph {
         if l.text.trim().eq_ignore_ascii_case(label) && l.right != "None" && !l.right.is_empty() {
             return Some(l.right.clone());
+        }
+    }
+    // Form-style labels ("Bill To:") often put the value on the next line
+    // directly below rather than to the right. Only fall back after the
+    // right-neighbour check so side-by-side layouts keep precedence.
+    for l in graph {
+        if l.text.trim().eq_ignore_ascii_case(label) && l.bottom != "None" && !l.bottom.is_empty() {
+            return Some(l.bottom.clone());
         }
     }
     for l in graph {
@@ -545,26 +577,30 @@ mod tests {
 
     #[test]
     fn test_rows_below_groups_by_band() {
-        let input = "H1|None|None|None|None|10.0|100.0|20.0|105.0\n\
-                     H2|None|None|None|None|30.0|100.0|40.0|105.0\n\
-                     r1|None|None|None|None|10.0|120.0|20.0|125.0\n\
-                     r2|None|None|None|None|30.0|121.0|40.0|126.0\n\
-                     r3|None|None|None|None|10.0|140.0|20.0|145.0\n";
+        // y grows upward: rows "below" a header at y=140 have smaller y.
+        // Rows are returned top-to-bottom (descending y).
+        let input = "H1|None|None|None|None|10.0|140.0|20.0|145.0\n\
+                     H2|None|None|None|None|30.0|140.0|40.0|145.0\n\
+                     r1|None|None|None|None|10.0|121.0|20.0|126.0\n\
+                     r2|None|None|None|None|30.0|120.0|40.0|125.0\n\
+                     r3|None|None|None|None|10.0|100.0|20.0|105.0\n";
         let graph = parse_flat_graph(input);
-        let rows = rows_below(&graph, 110.0, 3.0);
+        let rows = rows_below(&graph, 130.0, 3.0);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[1].len(), 1);
+        // Within the shared band, larger y comes first.
         assert_eq!(rows[0][0].text, "r1");
+        assert_eq!(rows[0][1].text, "r2");
         assert_eq!(rows[1][0].text, "r3");
     }
 
     #[test]
     fn test_cell_for_header_picks_nearest_column() {
-        let input = "date_h|None|None|None|None|10.0|100.0|20.0|105.0\n\
-                     amount_h|None|None|None|None|40.0|100.0|50.0|105.0\n\
-                     row_date|None|None|None|None|12.0|120.0|22.0|125.0\n\
-                     row_amount|None|None|None|None|42.0|120.0|50.0|125.0\n";
+        let input = "date_h|None|None|None|None|10.0|120.0|20.0|125.0\n\
+                     amount_h|None|None|None|None|40.0|120.0|50.0|125.0\n\
+                     row_date|None|None|None|None|12.0|100.0|22.0|105.0\n\
+                     row_amount|None|None|None|None|42.0|100.0|50.0|105.0\n";
         let graph = parse_flat_graph(input);
         let date_h = find_header(&graph, "date_h").unwrap();
         let amount_h = find_header(&graph, "amount_h").unwrap();
@@ -605,13 +641,66 @@ mod tests {
         assert!(json.contains("\"invoice_number\":\"INV-001\""));
     }
 
+    /// Decodes the 4-byte little-endian length-prefixed payload emitted by the
+    /// `emit_*` functions into a JSON value.
+    fn decode_emitted(bytes: &[u8]) -> serde_json::Value {
+        assert!(bytes.len() >= 4, "missing length prefix");
+        let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        assert_eq!(len, bytes.len() - 4, "length prefix must match payload");
+        serde_json::from_slice(&bytes[4..]).expect("emitted payload must be valid JSON")
+    }
+
+    #[test]
+    fn test_emit_json_typed_with_confidence_empty_fields_is_valid_json() {
+        // Previously produced `{"_confidence":{}, }` (trailing comma) and an
+        // unbalanced brace — invalid JSON for the "no fields extracted" case.
+        let result = emit_json_typed_with_confidence(&[], &[]);
+        let value = decode_emitted(&result);
+        assert_eq!(value, serde_json::json!({"_confidence": {}}));
+
+        // Confidence entries without extracted fields are still valid JSON.
+        let result = emit_json_typed_with_confidence(&[], &[("invoice_number", "fuzzy")]);
+        let value = decode_emitted(&result);
+        assert_eq!(value["_confidence"]["invoice_number"], "fuzzy");
+        assert!(value.get("invoice_number").is_none());
+    }
+
+    #[test]
+    fn test_emit_json_typed_with_confidence_parses_with_fields() {
+        let fields = [
+            ("client_name", JsonValue::Str("Ujjwal".to_string())),
+            (
+                "transactions",
+                JsonValue::Array(vec![vec![
+                    ("date".to_string(), "26-Jun-2025".to_string()),
+                    ("amount".to_string(), "7,999.60".to_string()),
+                ]]),
+            ),
+        ];
+        let confidence = [("client_name", "exact"), ("transactions", "heuristic")];
+        let result = emit_json_typed_with_confidence(&fields, &confidence);
+        let value = decode_emitted(&result);
+        assert_eq!(value["client_name"], "Ujjwal");
+        assert_eq!(value["transactions"][0]["date"], "26-Jun-2025");
+        assert_eq!(value["transactions"][0]["amount"], "7,999.60");
+        assert_eq!(value["_confidence"]["client_name"], "exact");
+        assert_eq!(value["_confidence"]["transactions"], "heuristic");
+        assert_eq!(value.as_object().map(|o| o.len()), Some(3));
+    }
+
     #[test]
     fn test_looks_like_date() {
         assert!(looks_like_date("26-Jun-2025"));
         assert!(looks_like_date("1-Jan-2025"));
+        assert!(looks_like_date("01-Nov-2023"));
+        assert!(looks_like_date("01Nov2023"));
+        assert!(looks_like_date("1 Nov 2023"));
+        assert!(looks_like_date("01/Nov/2023"));
+        assert!(!looks_like_date("01-XYZ-2025"));
         assert!(!looks_like_date("Total"));
         assert!(!looks_like_date("Page 2 of 4"));
         assert!(!looks_like_date("2026-05-23"));
+        assert!(!looks_like_date("01Nov2023Purchasense"));
         assert!(!looks_like_date(""));
     }
 
@@ -620,7 +709,9 @@ mod tests {
         let input = "Email Id: ujjwal@example.com|None|None|None|None|10.0|100.0|20.0|105.0\n\
                      Mobile:|None|None|None|+919045473158|10.0|90.0|20.0|95.0\n\
                       Nominee 1: DEVENDRA KUMAR|None|None|None|None|10.0|80.0|20.0|85.0\n\
-                     PAN: AMXPU9247Q|None|None|None|None|10.0|70.0|20.0|75.0\n";
+                     PAN: AMXPU9247Q|None|None|None|None|10.0|70.0|20.0|75.0\n\
+                     Bill To:|None|Acme Corp|None|None|10.0|60.0|20.0|65.0\n\
+                     Account:|None|Below Value|None|Right Value|10.0|50.0|20.0|55.0\n";
         let graph = parse_flat_graph(input);
         assert_eq!(
             find_label_value(&graph, "Email Id:").as_deref(),
@@ -637,6 +728,16 @@ mod tests {
         assert_eq!(
             find_label_value(&graph, "Pan:").as_deref(),
             Some("AMXPU9247Q")
+        );
+        // Form-style label: value sits on the next line, not to the right.
+        assert_eq!(
+            find_label_value(&graph, "Bill To:").as_deref(),
+            Some("Acme Corp")
+        );
+        // A right-hand value always wins over a below value.
+        assert_eq!(
+            find_label_value(&graph, "Account:").as_deref(),
+            Some("Right Value")
         );
         assert_eq!(find_label_value(&graph, "Missing:"), None);
     }
@@ -663,17 +764,22 @@ mod tests {
 
     #[test]
     fn test_find_transaction_rows_page_independent() {
-        // Page 1 header at y=500, rows at y=480/470; page 2 header at y=1500, row at y=1480.
+        // Pages stack downward: page 1 rows at large positive y, page 2 rows at
+        // negative y. Reading order is descending y, so page 1 rows come first
+        // (top-to-bottom), then page 2 rows.
         let input = "Date|None|None|None|None|28.0|500.0|45.0|508.0\n\
                      26-Jun-2025|None|None|None|7,999.60|28.0|480.0|65.0|488.0\n\
                      24-Jul-2025|None|None|None|7,999.60|28.0|470.0|65.0|478.0\n\
-                     Date|None|None|None|None|28.0|1500.0|45.0|1508.0\n\
-                     01-Jan-2026|None|None|None|7,999.60|28.0|1480.0|65.0|1488.0\n";
+                     Date|None|None|None|None|28.0|-300.0|45.0|-292.0\n\
+                     01-Jan-2026|None|None|None|7,999.60|28.0|-320.0|65.0|-312.0\n\
+                     02-Feb-2026|None|None|None|7,999.60|28.0|-330.0|65.0|-322.0\n";
         let graph = parse_flat_graph(input);
         let rows = find_transaction_rows(&graph, 2.0);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0][0].text, "26-Jun-2025");
-        assert_eq!(rows[1][0].text, "24-Jul-2025");
-        assert_eq!(rows[2][0].text, "01-Jan-2026");
+        assert_eq!(rows.len(), 4);
+        let dates: Vec<&str> = rows.iter().map(|r| r[0].text.as_str()).collect();
+        assert_eq!(
+            dates,
+            vec!["26-Jun-2025", "24-Jul-2025", "01-Jan-2026", "02-Feb-2026"]
+        );
     }
 }

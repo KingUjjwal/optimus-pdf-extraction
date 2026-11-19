@@ -10,7 +10,11 @@ use optimus_core::TextSpan;
 /// Groups spans into visual rows by vertical-center proximity. Spans are sorted
 /// by `y0`, then accumulated in one pass: a span joins the current row when its
 /// center is within `y_tol` of the row's reference center, otherwise it starts a
-/// new row. Rows are returned in ascending-y order.
+/// new row.
+///
+/// Rows are returned in **ascending y** order — bottom-to-top for real PDFs,
+/// whose coordinates are y-up (the top of a page has the LARGEST y). Callers
+/// that need the visual top-most row must use the last row, not the first.
 pub fn group_rows(spans: &[TextSpan], y_tol: f32) -> Vec<Vec<&TextSpan>> {
     let mut sorted: Vec<&TextSpan> = spans.iter().collect();
     sorted.sort_by(|a, b| a.y0.total_cmp(&b.y0));
@@ -30,22 +34,55 @@ pub fn group_rows(spans: &[TextSpan], y_tol: f32) -> Vec<Vec<&TextSpan>> {
     rows
 }
 
-/// True when a cell looks like a `DD-MMM-YYYY` transaction date
-/// (e.g. `26-Jun-2025`). Shared by transaction-column and table detection.
+/// True when a cell looks like a transaction date. Accepts the common
+/// `DD-MMM-YYYY` form plus separator variants (`DD/MMM/YYYY`, `DD.MMM.YYYY`,
+/// `DD MMM YYYY`) and the compact `DDMMMYYYY` form used by some Indian
+/// mutual-fund / bank statements.
 pub fn looks_like_date(s: &str) -> bool {
     let s = s.trim();
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 {
+    // Day: one or two leading ASCII digits.
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() && i < 2 && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
         return false;
     }
-    let (d, m, y) = (parts[0], parts[1], parts[2]);
-    d.len() <= 2
-        && !d.is_empty()
-        && d.chars().all(|c| c.is_numeric())
-        && m.len() == 3
-        && m.chars().all(|c| c.is_alphabetic())
-        && y.len() == 4
-        && y.chars().all(|c| c.is_numeric())
+    let mut rest = &s[i..];
+    rest = strip_date_sep(rest);
+    // Month: three-letter English abbreviation (char-boundary safe).
+    let month = match rest.get(..3) {
+        Some(m) => m,
+        None => return false,
+    };
+    if !is_month_abbrev(month) {
+        return false;
+    }
+    rest = match rest.get(3..) {
+        Some(r) => r,
+        None => return false,
+    };
+    rest = strip_date_sep(rest);
+    // Year: exactly four digits, nothing trailing.
+    rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strips one leading date separator (`-`, `/`, `.`, space), if present.
+fn strip_date_sep(s: &str) -> &str {
+    match s.as_bytes().first() {
+        Some(b'-') | Some(b'/') | Some(b'.') | Some(b' ') => &s[1..],
+        _ => s,
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// True for the 12 English month abbreviations (case-insensitive, allocation-free).
+fn is_month_abbrev(m: &str) -> bool {
+    m.len() == 3 && MONTHS.iter().any(|x| m.eq_ignore_ascii_case(x))
 }
 
 #[cfg(test)]
@@ -81,11 +118,29 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_returned_bottom_to_top() {
+        // PDFs are y-up: the visually top-most row has the largest y and comes
+        // LAST in the returned order.
+        let spans = vec![span("bottom", 0.0), span("top", 40.0), span("middle", 20.0)];
+        let rows = group_rows(&spans, 4.0);
+        let order: Vec<&str> = rows.iter().map(|r| r[0].text.as_str()).collect();
+        assert_eq!(order, vec!["bottom", "middle", "top"]);
+    }
+
+    #[test]
     fn dates() {
         assert!(looks_like_date("26-Jun-2025"));
         assert!(looks_like_date("1-Jan-2025"));
+        assert!(looks_like_date("01-dec-2026"));
+        assert!(looks_like_date("01Nov2023"));
+        assert!(looks_like_date("1 Nov 2023"));
+        assert!(looks_like_date("01/Nov/2023"));
+        assert!(looks_like_date("01.Nov.2023"));
+        assert!(!looks_like_date("01-XYZ-2025")); // bogus month rejected
         assert!(!looks_like_date("2026-05-23"));
         assert!(!looks_like_date("Total"));
         assert!(!looks_like_date(""));
+        assert!(!looks_like_date("1-Jan-2025-extra"));
+        assert!(!looks_like_date("01Nov2023Purchasense"));
     }
 }

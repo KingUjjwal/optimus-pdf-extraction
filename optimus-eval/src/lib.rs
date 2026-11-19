@@ -31,6 +31,15 @@ pub struct CaseResult {
     pub schema: String,
 }
 
+/// Computes the schema the deterministic (offline) pipeline would produce.
+///
+/// Mirrors production schema discovery: `infer_schema` alone omits the
+/// `transactions` array that `discover_schema_from_spans` adds, so scoring with
+/// it systematically under-measured table extraction.
+fn schema_for_spans(spans: &[optimus_core::TextSpan]) -> String {
+    optimus_agent::discover_schema_from_spans(spans)
+}
+
 /// Run the offline pipeline on one PDF and score it against ground truth.
 pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
     let gt_str = std::fs::read_to_string(gt_path)
@@ -40,7 +49,7 @@ pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
 
     let spans = optimus_core::extract_spans(pdf_path)
         .with_context(|| format!("extract spans from {:?}", pdf_path))?;
-    let schema = optimus_agent::infer_schema(&spans);
+    let schema = schema_for_spans(&spans);
 
     let predicted: std::collections::HashSet<String> =
         serde_json::from_str::<serde_json::Value>(&schema)
@@ -134,6 +143,20 @@ pub fn evaluate_corpus(fixtures_dir: &Path) -> Result<Vec<CaseResult>> {
 mod tests {
     use super::*;
 
+    fn span(text: &str, x0: f32, y0: f32) -> optimus_core::TextSpan {
+        optimus_core::TextSpan {
+            text: text.into(),
+            x0,
+            y0,
+            x1: x0 + 60.0,
+            y1: y0 + 12.0,
+            page: None,
+            font_size: 10.0,
+            is_bold: false,
+            is_italic: false,
+        }
+    }
+
     #[test]
     fn gt_parses_from_json() {
         let gt: GroundTruth = serde_json::from_str(
@@ -142,5 +165,31 @@ mod tests {
         .unwrap();
         assert_eq!(gt.fields.len(), 3);
         assert_eq!(gt.kv[0].0, "Invoice Number");
+    }
+
+    #[test]
+    fn scoring_schema_includes_deterministic_transactions_array() {
+        // Header row above three date-aligned transaction rows. `infer_schema`
+        // alone would omit the `transactions` array; the evaluator must use the
+        // same discovery path as production.
+        let mut spans = vec![
+            span("Date", 100.0, 720.0),
+            span("Description", 200.0, 720.0),
+            span("Amount", 300.0, 720.0),
+        ];
+        for (i, amount) in ["100.00", "200.00", "300.00"].iter().enumerate() {
+            let y = 700.0 - i as f32 * 20.0;
+            spans.push(span("01-Jun-2025", 100.0, y));
+            spans.push(span("Payment", 200.0, y));
+            spans.push(span(amount, 300.0, y));
+        }
+
+        let schema: serde_json::Value = serde_json::from_str(&schema_for_spans(&spans)).unwrap();
+        assert_eq!(
+            schema.get("transactions").and_then(|v| v.get("type")),
+            Some(&serde_json::Value::String("array".into())),
+            "schema should contain the deterministic transactions array: {}",
+            schema
+        );
     }
 }

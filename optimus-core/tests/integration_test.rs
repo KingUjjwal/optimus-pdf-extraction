@@ -1,6 +1,6 @@
 use optimus_core::{
-    build_spatial_graph, detect_pdf_type, extract_spans, generate_ascii_grid_with_config,
-    GridConfig, GridFormat, PdfType, TextSpan,
+    build_spatial_graph, detect_pdf_type, extract_spans, generate_ascii_grid,
+    generate_ascii_grid_with_config, GridConfig, GridFormat, PdfType, TextSpan,
 };
 use std::time::Instant;
 
@@ -139,6 +139,75 @@ fn classify_real_text_fixtures() {
         );
         assert!(result.pages_sampled >= 1, "{fixture}: nothing sampled");
     }
+}
+
+/// Asserts that `first` occurs before `second` in `grid` (byte positions).
+fn assert_grid_order(grid: &str, first: &str, second: &str) {
+    let first_pos = grid
+        .find(first)
+        .unwrap_or_else(|| panic!("grid missing {first:?}:\n{grid}"));
+    let second_pos = grid
+        .find(second)
+        .unwrap_or_else(|| panic!("grid missing {second:?}:\n{grid}"));
+    assert!(
+        first_pos < second_pos,
+        "expected {first:?} before {second:?}, got positions {first_pos} and {second_pos}:\n{grid}"
+    );
+}
+
+#[test]
+fn multi_page_pages_stack_in_reading_order() {
+    let path = "tests/fixtures/two_page.pdf";
+    let spans = extract_spans(path).expect("Failed to extract two_page spans");
+
+    let page1: Vec<&TextSpan> = spans.iter().filter(|s| s.page == Some(1)).collect();
+    let page2: Vec<&TextSpan> = spans.iter().filter(|s| s.page == Some(2)).collect();
+    assert!(!page1.is_empty(), "two_page.pdf: page 1 has no spans");
+    assert!(!page2.is_empty(), "two_page.pdf: page 2 has no spans");
+
+    // Page 2 is stacked entirely below page 1: every page-1 y0 is greater
+    // than every page-2 y0 (y grows upward).
+    let min_page1_y0 = page1.iter().map(|s| s.y0).fold(f32::MAX, f32::min);
+    let max_page2_y0 = page2.iter().map(|s| s.y0).fold(f32::MIN, f32::max);
+    assert!(
+        min_page1_y0 > max_page2_y0,
+        "pages overlap: min page-1 y0 = {min_page1_y0}, max page-2 y0 = {max_page2_y0}"
+    );
+
+    // Descending y must equal reading order in the rendered grid.
+    let grid = generate_ascii_grid(&spans);
+    assert_grid_order(&grid, "ALPHA PAGE ONE", "BETA PAGE TWO");
+}
+
+#[test]
+fn sparse_multi_page_text_does_not_interleave() {
+    let path = "tests/fixtures/sparse_two_page.pdf";
+    let spans = extract_spans(path).expect("Failed to extract sparse_two_page spans");
+
+    let page1: Vec<&TextSpan> = spans.iter().filter(|s| s.page == Some(1)).collect();
+    let page2: Vec<&TextSpan> = spans.iter().filter(|s| s.page == Some(2)).collect();
+    assert!(
+        !page1.is_empty(),
+        "sparse_two_page.pdf: page 1 has no spans"
+    );
+    assert!(
+        !page2.is_empty(),
+        "sparse_two_page.pdf: page 2 has no spans"
+    );
+
+    let min_page1_y0 = page1.iter().map(|s| s.y0).fold(f32::MAX, f32::min);
+    let max_page2_y0 = page2.iter().map(|s| s.y0).fold(f32::MIN, f32::max);
+    assert!(
+        min_page1_y0 > max_page2_y0,
+        "sparse pages overlap: min page-1 y0 = {min_page1_y0}, max page-2 y0 = {max_page2_y0}"
+    );
+
+    // A sparse page 1 must still own a full slot: page-2 text appears after
+    // page-1 text and page-2 rows stay in their own top-to-bottom order rather
+    // than being interleaved with the page above.
+    let grid = generate_ascii_grid(&spans);
+    assert_grid_order(&grid, "GAMMA SPARSE TOP", "DELTA PAGE TWO");
+    assert_grid_order(&grid, "DELTA PAGE TWO", "DeltaBottom: D9");
 }
 
 #[test]

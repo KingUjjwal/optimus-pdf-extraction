@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wasmtime::*;
 
 /// Generic record resulting from PDF extraction. Scalar fields are JSON strings;
@@ -86,10 +86,25 @@ impl ProcessSummary {
     }
 }
 
+/// A compiled module plus a hash of the bytes it was built from, so a recompile
+/// (e.g. after a schema edit) invalidates the cached module automatically.
+struct CachedModule {
+    hash: blake3::Hash,
+    module: Module,
+}
+
 /// Wasmtime-based WASM execution host with module pre-compilation cache.
 pub struct WasmHost {
     engine: Engine,
-    module_cache: Arc<parking_lot::RwLock<HashMap<String, Module>>>,
+    module_cache: Arc<parking_lot::RwLock<HashMap<String, CachedModule>>>,
+}
+
+/// Process-wide host shared by the batch/streaming entry points, so the
+/// compiled-module cache and the Cranelift `Engine` survive across calls
+/// instead of being rebuilt (cold) for every batch.
+fn shared_host() -> &'static WasmHost {
+    static HOST: OnceLock<WasmHost> = OnceLock::new();
+    HOST.get_or_init(WasmHost::new)
 }
 
 impl Default for WasmHost {
@@ -123,22 +138,26 @@ impl WasmHost {
         wasm_bytes: &[u8],
         flat_graph: &str,
     ) -> Result<String> {
-        let module = {
+        // Key the cache on the *content* of the module, not just the layout id:
+        // the same layout can be recompiled with a different schema, and a
+        // stale in-memory module would otherwise be served forever.
+        let hash = blake3::hash(wasm_bytes);
+        let cached = {
             let cache = self.module_cache.read();
-            cache.get(layout_id).cloned()
+            cache
+                .get(layout_id)
+                .filter(|c| c.hash == hash)
+                .map(|c| c.module.clone())
         };
-        if let Some(module) = module {
+        if let Some(module) = cached {
             return Self::run_module(&self.engine, &module, flat_graph);
         }
 
         let module = Module::new(&self.engine, wasm_bytes)?;
         let result = Self::run_module(&self.engine, &module, flat_graph)?;
-        {
-            let mut cache = self.module_cache.write();
-            cache
-                .entry(layout_id.to_string())
-                .or_insert_with(|| module.clone());
-        }
+        self.module_cache
+            .write()
+            .insert(layout_id.to_string(), CachedModule { hash, module });
         Ok(result)
     }
 
@@ -146,9 +165,17 @@ impl WasmHost {
     #[tracing::instrument(skip(self, wasm_bytes), fields(layout_id = %layout_id))]
     pub fn precompile(&self, layout_id: &str, wasm_bytes: &[u8]) -> Result<()> {
         let module = Module::new(&self.engine, wasm_bytes)?;
-        let mut cache = self.module_cache.write();
-        cache.insert(layout_id.to_string(), module);
+        let hash = blake3::hash(wasm_bytes);
+        self.module_cache
+            .write()
+            .insert(layout_id.to_string(), CachedModule { hash, module });
         Ok(())
+    }
+
+    /// Drop a compiled module from the cache (e.g. after clearing a layout).
+    #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
+    pub fn invalidate(&self, layout_id: &str) {
+        self.module_cache.write().remove(layout_id);
     }
 
     /// Check if a layout is already cached.
@@ -175,7 +202,8 @@ impl WasmHost {
         let free_buf_fn = instance.get_typed_func::<(u32, u32), ()>(&mut store, "free_buf")?;
 
         let graph_bytes = flat_graph.as_bytes();
-        let graph_len = graph_bytes.len() as u32;
+        let graph_len =
+            u32::try_from(graph_bytes.len()).map_err(|_| anyhow!("flat graph exceeds 4 GiB"))?;
 
         let guest_ptr = alloc_fn.call(&mut store, graph_len)?;
         memory.write(&mut store, guest_ptr as usize, graph_bytes)?;
@@ -199,16 +227,51 @@ impl WasmHost {
             ));
         }
 
+        // `result_ptr` is guest-controlled; `result_ptr + 4` can overflow u32.
+        let data_start = (result_ptr as usize)
+            .checked_add(4)
+            .ok_or_else(|| anyhow!("result pointer overflow"))?;
         let mut result_bytes = vec![0u8; result_len as usize];
-        memory.read(&store, (result_ptr + 4) as usize, &mut result_bytes)?;
+        memory.read(&store, data_start, &mut result_bytes)?;
 
         let result_str = String::from_utf8(result_bytes)?;
 
-        free_buf_fn.call(&mut store, (result_ptr, result_len + 4))?;
-        free_buf_fn.call(&mut store, (guest_ptr, graph_len))?;
+        // Cleanup is best-effort: a trap here must not discard a valid result.
+        let _ = free_buf_fn.call(&mut store, (result_ptr, result_len.saturating_add(4)));
+        let _ = free_buf_fn.call(&mut store, (guest_ptr, graph_len));
 
         Ok(result_str)
     }
+}
+
+/// Loads a cached WASM module, repairing a missing file from the sled DB.
+///
+/// `is_layout_cached` can report a hit from sled when the on-disk `.wasm` was
+/// removed (interrupted write, manual cleanup, a bundled cache). Reading only
+/// the file then failed the extraction even though the bytes were available.
+/// Sled entries must look like WASM (`\\0asm`) — older CLI builds stored a
+/// `"cached"` placeholder, which must never be treated as a module.
+fn load_cached_wasm(cache_dir: &Path, layout_id: &str) -> Option<Vec<u8>> {
+    let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
+    if let Ok(bytes) = std::fs::read(&wasm_path) {
+        if bytes.starts_with(b"\0asm") {
+            return Some(bytes);
+        }
+        tracing::warn!("ignoring corrupt cached module {:?}", wasm_path);
+    }
+    let db = optimus_router::LayoutDb::open(cache_dir).ok()?;
+    let bytes = db.lookup(layout_id).ok().flatten()?;
+    if !bytes.starts_with(b"\0asm") {
+        tracing::warn!(
+            "ignoring non-WASM sled entry for layout {} (legacy placeholder)",
+            layout_id
+        );
+        return None;
+    }
+    if let Err(e) = std::fs::write(&wasm_path, &bytes) {
+        tracing::warn!("could not restore {:?} from sled: {}", wasm_path, e);
+    }
+    Some(bytes)
 }
 
 /// Shared extraction pipeline: spans → graph → layout_id → cache/compile → WASM execute → record.
@@ -236,31 +299,41 @@ pub fn extract_from_spans_with_schema(
     let core_spans: Vec<_> = graph.nodes.iter().map(|n| n.span.clone()).collect();
     let layout_id = optimus_router::calculate_layout_id(&core_spans);
 
-    let is_cached = optimus_router::is_layout_cached(&layout_id, cache_dir)
+    let cache_ready = optimus_router::is_layout_cached(&layout_id, cache_dir)
         && optimus_agent::manifest_cache_current(&layout_id, cache_dir);
-
-    let wasm_bytes = if is_cached {
-        let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-        std::fs::read(&wasm_path)
-            .map_err(|e| anyhow!("read cached wasm for {}: {}", layout_id, e))?
+    let cached_bytes = if cache_ready {
+        load_cached_wasm(cache_dir, &layout_id)
     } else {
-        // An explicit, non-empty schema wins; otherwise infer deterministically,
-        // computing the document features once and reusing them.
-        let effective_schema = match schema.map(str::trim) {
-            Some(s) if !s.is_empty() && s != "{}" => s.to_string(),
-            _ => {
-                let features = optimus_agent::DocumentFeatures::compute(&core_spans);
-                optimus_agent::discover_schema_from_spans_with_features(&core_spans, &features)
-            }
-        };
-        optimus_agent::compile_extraction_logic(&layout_id, &graph, &effective_schema, cache_dir)
+        None
+    };
+    let was_cached = cached_bytes.is_some();
+
+    let wasm_bytes = match cached_bytes {
+        Some(bytes) => bytes,
+        None => {
+            // An explicit, non-empty schema wins; otherwise infer deterministically,
+            // computing the document features once and reusing them.
+            let effective_schema = match schema.map(str::trim) {
+                Some(s) if !s.is_empty() && s != "{}" => s.to_string(),
+                _ => {
+                    let features = optimus_agent::DocumentFeatures::compute(&core_spans);
+                    optimus_agent::discover_schema_from_spans_with_features(&core_spans, &features)
+                }
+            };
+            optimus_agent::compile_extraction_logic(
+                &layout_id,
+                &graph,
+                &effective_schema,
+                cache_dir,
+            )
             .map_err(|e| anyhow!("compile {}: {}", layout_id, e))?
+        }
     };
 
     let output_json = host.execute_extraction(&layout_id, &wasm_bytes, &flat_graph)?;
     let (record, confidence) = parse_extracted_with_confidence(&output_json)?;
 
-    Ok((record, confidence, layout_id, is_cached))
+    Ok((record, confidence, layout_id, was_cached))
 }
 
 /// Dynamic high-concurrency PDF ingestion and JIT extraction pipeline powered by Rayon.
@@ -289,18 +362,22 @@ pub fn process_pdfs_streaming<I>(
 where
     I: Iterator<Item = PathBuf> + Send + 'static,
 {
+    // A zero chunk size made `buffer.len() >= chunk_size` always true, emitting
+    // one record per batch; clamp to at least 1.
+    let chunk_size = chunk_size.max(1);
     let (tx, rx) = std::sync::mpsc::channel();
     let cache_dir_owned = cache_dir.to_path_buf();
 
     std::thread::spawn(move || {
-        let host = Arc::new(WasmHost::new());
+        let host = shared_host();
         let cache_dir_arc = Arc::new(cache_dir_owned);
 
-        let (record_tx, record_rx) = std::sync::mpsc::channel();
+        // Per-file results are forwarded as `Result` so ingestion/extraction
+        // failures reach the consumer instead of being silently dropped.
+        let (record_tx, record_rx) = std::sync::mpsc::channel::<Result<ExtractedRecord, String>>();
 
         // Spawn the parallel extraction
         let cache_ref = Arc::clone(&cache_dir_arc);
-        let host_ref = Arc::clone(&host);
 
         rayon::spawn(move || {
             paths_iter
@@ -309,34 +386,62 @@ where
                     let path_ref = path.as_path();
                     let spans = match optimus_core::extract_spans(path_ref) {
                         Ok(s) => s,
-                        Err(_) => return,
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("[{}] {}", path.display(), e)));
+                            return;
+                        }
                     };
 
-                    if let Ok((record, _, _, _)) = extract_from_spans(&host_ref, &spans, &cache_ref)
-                    {
-                        let _ = tx.send(record);
+                    match extract_from_spans(host, &spans, &cache_ref) {
+                        Ok((record, _, _, _)) => {
+                            let _ = tx.send(Ok(record));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("[{}] {}", path.display(), e)));
+                        }
                     }
                 });
         });
 
         // Batch up results and emit Arrow RecordBatches
         let mut buffer = Vec::with_capacity(chunk_size);
-        while let Ok(record) = record_rx.recv() {
-            buffer.push(record);
-            if buffer.len() >= chunk_size {
-                if let Ok(batch) = build_arrow_record_batch(&buffer) {
-                    if tx.send(Ok(batch)).is_err() {
-                        return; // Receiver dropped
+        while let Ok(item) = record_rx.recv() {
+            match item {
+                Ok(record) => {
+                    buffer.push(record);
+                    if buffer.len() >= chunk_size {
+                        match build_arrow_record_batch(&buffer) {
+                            Ok(batch) => {
+                                if tx.send(Ok(batch)).is_err() {
+                                    return; // Receiver dropped
+                                }
+                            }
+                            Err(e) => {
+                                if tx.send(Err(anyhow!("arrow batch build: {}", e))).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        buffer.clear();
                     }
                 }
-                buffer.clear();
+                Err(msg) => {
+                    if tx.send(Err(anyhow!(msg))).is_err() {
+                        return;
+                    }
+                }
             }
         }
 
         // Send final chunk
         if !buffer.is_empty() {
-            if let Ok(batch) = build_arrow_record_batch(&buffer) {
-                let _ = tx.send(Ok(batch));
+            match build_arrow_record_batch(&buffer) {
+                Ok(batch) => {
+                    let _ = tx.send(Ok(batch));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow!("arrow batch build: {}", e)));
+                }
             }
         }
     });
@@ -348,7 +453,7 @@ where
 /// Shares a single WasmHost across all Rayon threads for optimal module cache reuse.
 #[tracing::instrument(skip(paths, cache_dir), fields(count = paths.len()))]
 pub fn process_pdfs_summary(paths: &[&Path], cache_dir: &Path) -> ProcessSummary {
-    let host = Arc::new(WasmHost::new());
+    let host = shared_host();
     let cache_dir_owned = cache_dir.to_path_buf();
 
     let results: Vec<ProcessResult> = paths
@@ -366,7 +471,7 @@ pub fn process_pdfs_summary(paths: &[&Path], cache_dir: &Path) -> ProcessSummary
                 }
             };
 
-            match extract_from_spans(&host, &spans, &cache_dir_owned) {
+            match extract_from_spans(host, &spans, &cache_dir_owned) {
                 Ok((record, _, _, _)) => (path_buf, Ok(record)),
                 Err(e) => (path_buf, Err((FailureStage::Extraction, format!("{}", e)))),
             }
@@ -431,7 +536,7 @@ fn build_arrow_batch_from_records(
     }
 
     let mut builders: Vec<StringBuilder> = (0..field_names.len())
-        .map(|_| StringBuilder::new())
+        .map(|_| StringBuilder::with_capacity(records.len(), records.len() * 24))
         .collect();
 
     for record in records {
@@ -471,7 +576,7 @@ pub fn build_dynamic_arrow_batch(
     }
 
     let mut builders: Vec<StringBuilder> = (0..field_names.len())
-        .map(|_| StringBuilder::new())
+        .map(|_| StringBuilder::with_capacity(records.len(), records.len() * 24))
         .collect();
 
     for record in records {
@@ -480,15 +585,10 @@ pub fn build_dynamic_arrow_batch(
                 Some(serde_json::Value::Null) | None => {
                     builders[i].append_null();
                 }
-                Some(v) => {
-                    let val = match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        serde_json::Value::Number(n) => n.to_string(),
-                        serde_json::Value::Bool(b) => b.to_string(),
-                        other => other.to_string(),
-                    };
-                    builders[i].append_value(&val);
-                }
+                Some(serde_json::Value::String(s)) => builders[i].append_value(s),
+                Some(serde_json::Value::Number(n)) => builders[i].append_value(n.to_string()),
+                Some(serde_json::Value::Bool(b)) => builders[i].append_value(b.to_string()),
+                Some(other) => builders[i].append_value(other.to_string()),
             }
         }
     }
@@ -665,6 +765,37 @@ mod tests {
         let batch = build_dynamic_arrow_batch(&[], &["col1", "col2"]).unwrap();
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.num_columns(), 2);
+    }
+
+    #[test]
+    fn load_cached_wasm_repairs_missing_file_from_sled() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "d".repeat(64);
+        let wasm = b"\0asm\x01\0\0\0".to_vec();
+        let db = optimus_router::LayoutDb::open(dir.path()).unwrap();
+        db.store(&layout_id, &wasm).unwrap();
+        // sled holds an exclusive lock per path; release it before reopening.
+        drop(db);
+
+        let restored = load_cached_wasm(dir.path(), &layout_id).expect("sled fallback");
+        assert_eq!(restored, wasm);
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("{}.wasm", layout_id))).unwrap(),
+            wasm,
+            "repaired module should be written back to disk"
+        );
+    }
+
+    #[test]
+    fn load_cached_wasm_ignores_legacy_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "e".repeat(64);
+        let db = optimus_router::LayoutDb::open(dir.path()).unwrap();
+        db.store(&layout_id, b"cached").unwrap();
+        drop(db);
+
+        assert!(load_cached_wasm(dir.path(), &layout_id).is_none());
+        assert!(!dir.path().join(format!("{}.wasm", layout_id)).exists());
     }
 
     #[test]

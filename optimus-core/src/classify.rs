@@ -196,6 +196,10 @@ fn classify_from_spans(spans: &[crate::TextSpan]) -> PdfTypeResult {
         let p = s.page.unwrap_or(1);
         *pages.entry(p).or_insert(0) += 1;
     }
+    // Note: spans only exist for pages that produced extractable text, so a
+    // trailing text-less page is invisible here. `page_count` is therefore the
+    // last page *with text*, not necessarily the document's real page count;
+    // `detect_from_document` handles full-page accounting.
     let max_page = pages.keys().copied().max().unwrap_or(1);
     let pages_with_text = pages.len() as u32;
     let pages_needing_ocr: Vec<u32> = (1..=max_page).filter(|p| !pages.contains_key(p)).collect();
@@ -383,6 +387,11 @@ pub fn detect_from_document(doc: &Document, config: &DetectionConfig) -> PdfType
     }
     pages_needing_ocr.sort_unstable();
     pages_needing_ocr.dedup();
+
+    // Phase 3 can append undecodable-font pages that the type-based phase did
+    // not flag (e.g. a TextBased document). Keep the summary flag consistent:
+    // a result that names OCR pages must never claim OCR is unnecessary.
+    let ocr_recommended = ocr_recommended || !pages_needing_ocr.is_empty();
 
     // Phase 4: explain each OCR-flagged page.
     let mut ocr_reasons_by_page: BTreeMap<u32, Vec<String>> = BTreeMap::new();
@@ -859,6 +868,34 @@ mod tests {
     }
 
     #[test]
+    fn textbased_undecodable_font_page_recommends_ocr() {
+        // Page 2 has text operators but an Identity-H Type0 font with no
+        // ToUnicode map: phase 3 flags it for OCR even though the document
+        // classifies as TextBased. `ocr_recommended` must agree with the
+        // emitted `pages_needing_ocr` list.
+        let doc = build_synthetic_document_with_undecodable_page();
+        let config = DetectionConfig {
+            strategy: ScanStrategy::Full,
+            ..DetectionConfig::default()
+        };
+        let result = detect_from_document(&doc, &config);
+
+        assert_eq!(result.pdf_type, PdfType::TextBased);
+        assert_eq!(result.pages_needing_ocr, vec![2]);
+        assert!(
+            result.ocr_recommended,
+            "pages_needing_ocr={:?} implies OCR must be recommended",
+            result.pages_needing_ocr
+        );
+        assert!(result
+            .ocr_reasons_by_page
+            .get(&2)
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|r| r.as_str() == OCR_REASON_SUSPECTED_GARBLED_TEXT)));
+    }
+
+    #[test]
     fn synthetic_blank_pdf_has_no_text() {
         let doc = build_synthetic_document(false);
         let result = detect_from_document(&doc, &DetectionConfig::default());
@@ -948,6 +985,88 @@ mod tests {
         let mut catalog = Dictionary::new();
         catalog.set("Type", Object::Name(b"Catalog".to_vec()));
         catalog.set("Pages", Object::Reference((4, 0)));
+        doc.objects.insert(catalog_id, Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc
+    }
+
+    /// Two-page document: page 1 is ordinary text, page 2 has a text operator
+    /// with a Type0 /Identity-H font that lacks a /ToUnicode map.
+    fn build_synthetic_document_with_undecodable_page() -> Document {
+        let content1 = b"BT /F1 12 Tf 72 700 Td (Invoice Number: INV-2026-001) Tj ET\n\
+                         BT /F1 12 Tf 72 680 Td (Date: 2026-05-23) Tj ET\n\
+                         BT /F1 12 Tf 72 660 Td (Total: $500.50) Tj ET\n"
+            .to_vec();
+        let content2 = b"BT /F2 12 Tf 72 700 Td (Undecodable page two) Tj ET\n".to_vec();
+
+        let content1_id = (1, 0);
+        let page1_id = (2, 0);
+        let content2_id = (3, 0);
+        let page2_id = (4, 0);
+        let pages_id = (5, 0);
+        let font_id = (6, 0);
+        let catalog_id = (7, 0);
+
+        let mut doc = Document::with_version("1.4");
+        doc.objects.insert(
+            content1_id,
+            Object::Stream(Stream::new(Dictionary::new(), content1)),
+        );
+        doc.objects.insert(
+            content2_id,
+            Object::Stream(Stream::new(Dictionary::new(), content2)),
+        );
+
+        let media_box = || {
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ])
+        };
+
+        let mut page1 = Dictionary::new();
+        page1.set("Type", Object::Name(b"Page".to_vec()));
+        page1.set("MediaBox", media_box());
+        page1.set("Contents", Object::Reference(content1_id));
+        doc.objects.insert(page1_id, Object::Dictionary(page1));
+
+        // Type0 + Identity-H + no ToUnicode: pdf_oxide/lopdf cannot decode it,
+        // so the page should be routed to OCR.
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+        doc.objects.insert(font_id, Object::Dictionary(font));
+
+        let mut font_map = Dictionary::new();
+        font_map.set("F2", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(font_map));
+
+        let mut page2 = Dictionary::new();
+        page2.set("Type", Object::Name(b"Page".to_vec()));
+        page2.set("MediaBox", media_box());
+        page2.set("Contents", Object::Reference(content2_id));
+        page2.set("Resources", Object::Dictionary(resources));
+        doc.objects.insert(page2_id, Object::Dictionary(page2));
+
+        let mut pages_tree = Dictionary::new();
+        pages_tree.set("Type", Object::Name(b"Pages".to_vec()));
+        pages_tree.set(
+            "Kids",
+            Object::Array(vec![
+                Object::Reference(page1_id),
+                Object::Reference(page2_id),
+            ]),
+        );
+        pages_tree.set("Count", Object::Integer(2));
+        doc.objects.insert(pages_id, Object::Dictionary(pages_tree));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
         doc.objects.insert(catalog_id, Object::Dictionary(catalog));
         doc.trailer.set("Root", Object::Reference(catalog_id));
         doc
