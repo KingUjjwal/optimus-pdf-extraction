@@ -1,0 +1,126 @@
+/* ==========================================================================
+   Optimus — Extraction Workspace (hero screen)
+   Screen-specific layout. Depends on tokens.css + components.css + app.css.
+   Theme-agnostic: works with or without theme-dark.css.
+   ========================================================================== */
+
+/* ── Pipeline strip ────────────────────────────────────────── */
+.pipestrip {
+  display: flex; align-items: center; gap: var(--s-3);
+  height: 50px; padding: 0 var(--s-6); flex: 0 0 auto;
+  background: var(--surface-2); border-bottom: 1px solid var(--border);
+}
+.phase { display: flex; align-items: center; gap: var(--s-2); }
+.phase-check {
+  width: 18px; height: 18px; border-radius: var(--r-full); flex: 0 0 auto;
+  display: grid; place-items: center;
+  background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border);
+}
+.phase-check svg { width: 11px; height: 11px; }
+.phase-name { font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: var(--text-2); }
+.phase-time { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+.phase-sep { width: 22px; height: 1px; background: var(--border-strong); border-radius: var(--r-full); }
+
+/* ── Workspace ─────────────────────────────────────────────── */
+.workspace {
+  flex: 1 1 auto; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) 452px;
+}
+
+/* Viewer ---------------------------------------------------- */
+.viewer { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
+.viewer-bar {
+  display: flex; align-items: center; gap: var(--s-3);
+  padding: var(--s-3) var(--s-5); flex: 0 0 auto; border-bottom: 1px solid var(--border);
+}
+.viewer-stage {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  display: flex; justify-content: center;
+  padding: var(--s-6); background: var(--stage);
+}
+.viewer-foot {
+  display: flex; align-items: center; gap: var(--s-5); flex-wrap: wrap;
+  padding: var(--s-3) var(--s-5); flex: 0 0 auto;
+  border-top: 1px solid var(--border); background: var(--surface);
+}
+.legend-item { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-xs); color: var(--text-3); }
+.legend-swatch { width: 10px; height: 10px; border-radius: 3px; flex: 0 0 auto; }
+.swatch-a { background: var(--hl-indigo-soft); border: 1px solid var(--hl-indigo); }
+.swatch-b { background: var(--hl-emerald-soft); border: 1px solid var(--hl-emerald); }
+.swatch-c { background: var(--hl-amber-soft); border: 1px solid var(--hl-amber); }
+.swatch-d { background: var(--hl-sky-soft); border: 1px solid var(--hl-sky); }
+
+/* ── The document page ─────────────────────────────────────────
+   The page carries its own palette, scoped right here, so a theme can
+   decide whether "paper" stays white or becomes a dimmed sheet.       */
+.doc-page {
+  width: 640px; flex: 0 0 auto;
+  background: #fff; border: 1px solid #e6eaf0;
+  border-radius: var(--r-sm); box-shadow: var(--shadow-md);
+  padding: var(--s-8) var(--s-8) var(--s-7);
+  color: #475569; font-size: var(--fs-sm); line-height: 1.75;
+
+  /* paper palette (light) */
+  --text: #0f172a;
+  --text-2: #475569;
+  --text-3: #64748b;
+  --muted: #94a3b8;
+  --border: #e6eaf0;
+  --hl-indigo: #4f46e5;   --hl-indigo-soft: #eef0fe;
+  --hl-emerald: #0f766e;  --hl-emerald-soft: #e6f4f1;
+  --hl-amber: #b45309;    --hl-amber-soft: #fdf3e3;
+  --hl-sky: #0369a1;      --hl-sky-soft: #e6f3fb;
+}
+.doc-head { display: flex; align-items: flex-start; justify-content: space-between; }
+.doc-brand { display: flex; align-items: center; gap: var(--s-3); }
+.doc-logo {
+  width: 38px; height: 38px; border-radius: var(--r-md); display: grid; place-items: center;
+  background: #0f172a; color: #fff; font-weight: var(--fw-bold); font-size: var(--fs-md);
+}
+.doc-co { font-size: var(--fs-base); font-weight: var(--fw-bold); color: var(--text); }
+.doc-addr { font-size: var(--fs-xs); color: var(--muted); }
+.doc-title { font-size: var(--fs-lg); font-weight: var(--fw-bold); letter-spacing: 0.14em; color: var(--text); }
+
+.doc-rule { height: 1px; background: var(--border); margin: var(--s-5) 0; }
+
+.doc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-4) var(--s-6); }
+.doc-field .k {
+  display: block; font-size: var(--fs-2xs); font-weight: var(--fw-semibold);
+  text-transform: uppercase; letter-spacing: var(--tracking-wide); color: var(--muted);
+}
+.doc-field .v { font-size: var(--fs-sm); color: var(--text); }
+
+.doc-h { margin: var(--s-5) 0 var(--s-2); font-size: var(--fs-2xs); font-weight: var(--fw-bold);
+  text-transform: uppercase; letter-spacing: var(--tracking-wide); color: var(--muted); }
+
+.doc-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.doc-table th {
+  text-align: left; padding: 6px 8px; border-bottom: 1.5px solid var(--text-3);
+  font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: var(--tracking-wide); color: var(--text-3);
+}
+.doc-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); }
+.doc-table .num { text-align: right; font-family: var(--font-mono); }
+.doc-totals { display: flex; justify-content: flex-end; margin-top: var(--s-4); }
+.doc-totals table { border-collapse: collapse; font-size: var(--fs-sm); min-width: 240px; }
+.doc-totals td { padding: 5px 8px; }
+.doc-totals td:first-child { color: var(--muted); }
+.doc-totals td:last-child { text-align: right; font-family: var(--font-mono); }
+.doc-totals tr.grand td { border-top: 1.5px solid var(--text-3); padding-top: 9px; font-weight: var(--fw-bold); color: var(--text); font-size: var(--fs-base); }
+
+/* Field highlights ------------------------------------------ */
+.hl { border-radius: 4px; padding: 1px 4px; margin: 0 -1px; font-weight: var(--fw-semibold); }
+.hl-a { background: var(--hl-indigo-soft); color: var(--hl-indigo); }
+.hl-b { background: var(--hl-emerald-soft); color: var(--hl-emerald); }
+.hl-c { background: var(--hl-amber-soft); color: var(--hl-amber); }
+.hl-d { background: var(--hl-sky-soft); color: var(--hl-sky); }
+
+/* ── Inspector ─────────────────────────────────────────────── */
+.inspector { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.inspector-head { padding: var(--s-4) var(--s-5); flex: 0 0 auto; border-bottom: 1px solid var(--border); }
+.inspector-title { font-size: var(--fs-lg); font-weight: var(--fw-bold); letter-spacing: var(--tracking-tight); }
+.inspector-sub { font-size: var(--fs-xs); color: var(--muted); }
+.inspector-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: var(--s-5); }
+.inspector-foot {
+  display: flex; align-items: center; gap: var(--s-2); flex: 0 0 auto;
+  padding: var(--s-3) var(--s-5); border-top: 1px solid var(--border); background: var(--surface-2);
+}

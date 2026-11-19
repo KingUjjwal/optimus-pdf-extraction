@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Optimus — GUI review board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="tokens.css" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  body {
+    margin: 0; padding: var(--s-7) var(--s-6) var(--s-9);
+    font-family: var(--font-sans); color: var(--text); background: var(--canvas);
+  }
+  .board-head { display: flex; align-items: baseline; gap: var(--s-4); flex-wrap: wrap; }
+  .board-title { font-size: var(--fs-2xl); font-weight: var(--fw-bold); letter-spacing: var(--tracking-tight); }
+  .board-sub { font-size: var(--fs-sm); color: var(--text-3); }
+  .board-note { margin: var(--s-3) 0 var(--s-7); font-size: var(--fs-sm); color: var(--text-3); max-width: 76ch; line-height: var(--lh-snug); }
+  .board-note code {
+    font-family: var(--font-mono); font-size: var(--fs-xs); background: var(--surface-3);
+    border: 1px solid var(--border); border-radius: var(--r-sm); padding: 1px 6px; color: var(--text-2);
+  }
+
+  .board-grid { display: flex; flex-direction: column; gap: var(--s-7); }
+  .screen { width: max-content; }
+  .screen-head { display: flex; align-items: center; gap: var(--s-3); margin-bottom: var(--s-2); }
+  .screen-name { font-size: var(--fs-md); font-weight: var(--fw-semibold); }
+  .screen-dim { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+  .screen-head a { margin-left: auto; font-size: var(--fs-xs); color: var(--accent); text-decoration: none; font-weight: var(--fw-semibold); }
+  .screen-head a:hover { text-decoration: underline; }
+
+  .scaler {
+    --s: 0.72;
+    position: relative; overflow: hidden;
+    width: calc(1440px * var(--s)); height: calc(900px * var(--s));
+    border: 1px solid var(--border-strong); border-radius: var(--r-lg);
+    box-shadow: var(--shadow-md); background: var(--surface);
+  }
+  .scaler iframe {
+    position: absolute; top: 0; left: 0; width: 1440px; height: 900px; border: 0;
+    transform: scale(var(--s)); transform-origin: top left;
+  }
+
+  /* Brand teaser */
+  .brand-card {
+    display: flex; align-items: center; gap: var(--s-6); flex-wrap: wrap;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+    padding: var(--s-5) var(--s-6); box-shadow: var(--shadow-sm); width: max-content;
+  }
+  .brand-card img.app { border-radius: 24%; box-shadow: var(--shadow-md); }
+  .brand-copy { max-width: 46ch; }
+  .brand-copy h3 { margin: 0 0 4px; font-size: var(--fs-lg); font-weight: var(--fw-bold); letter-spacing: var(--tracking-tight); }
+  .brand-copy p { margin: 0; font-size: var(--fs-sm); color: var(--text-3); line-height: var(--lh-snug); }
+  .brand-copy a { display: inline-block; margin-top: var(--s-3); font-size: var(--fs-sm); color: var(--accent); text-decoration: none; font-weight: var(--fw-semibold); }
+  .brand-copy a:hover { text-decoration: underline; }
+  .size-row { display: flex; align-items: flex-end; gap: var(--s-4); }
+  .size-row img { border-radius: 22%; box-shadow: var(--shadow-sm); }
+</style>
+</head>
+<body>
+
+  <header class="board-head">
+    <span class="board-title">Optimus · GUI review</span>
+    <span class="board-sub">hero + brand</span>
+  </header>
+
+  <p class="board-note">
+    <b>Flip the switch in the top-right</b> of the frame to move between light and dark — it is a
+    pure-CSS toggle (<code>:root:has(#theme-switch:checked)</code>), no JavaScript. All colour comes
+    from tokens, so the theme is one file: <code>theme-dark.css</code>. Saving any file reloads this
+    page automatically.
+  </p>
+
+  <div class="board-grid">
+
+    <section class="screen">
+      <div class="screen-head">
+        <span class="screen-name">01 · Upload — first run</span>
+        <span class="screen-dim">1440 × 900</span>
+        <a href="upload.html">Open full size ↗</a>
+      </div>
+      <div class="scaler">
+        <iframe src="upload.html" title="Upload — first run"></iframe>
+      </div>
+    </section>
+
+    <section class="screen">
+      <div class="screen-head">
+        <span class="screen-name">02 · Extraction workspace</span>
+        <span class="screen-dim">1440 × 900</span>
+        <a href="hero.html">Open full size ↗</a>
+      </div>
+      <div class="scaler">
+        <iframe src="hero.html" title="Extraction workspace"></iframe>
+      </div>
+    </section>
+
+    <section class="screen">
+      <div class="screen-head">
+        <span class="screen-name">03 · Brand mark</span>
+        <span class="screen-dim">icon · glyph · sizes</span>
+        <a href="brand.html">Open brand sheet ↗</a>
+      </div>
+      <div class="brand-card">
+        <img class="app" src="brand/app-icon-light.svg" alt="Optimus app icon" width="96" height="96" />
+        <div class="brand-copy">
+          <h3>A bot with a face</h3>
+          <p>
+            The old mark was three stacked chevrons — generic, and it said "layers" rather than
+            anything about the product. The new one is a <b>finned mech head</b>: a crest, swept
+            side fins, angled eyes and a mouth vent. The fins give it a heroic silhouette and the
+            eyes give it attitude — an original character, not a stock icon.
+          </p>
+          <a href="brand.html">See the brand sheet ↗</a>
+        </div>
+        <div class="size-row">
+          <img src="brand/app-icon-light.svg" alt="" width="64" height="64" />
+          <img src="brand/app-icon-light.svg" alt="" width="40" height="40" />
+          <img src="brand/app-icon-light.svg" alt="" width="24" height="24" />
+          <img src="brand/app-icon.svg" alt="" width="24" height="24" title="dark tile" />
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+</body>
+</html>

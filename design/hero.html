@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Optimus — Extraction Workspace</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="tokens.css" />
+<link rel="stylesheet" href="components.css" />
+<link rel="stylesheet" href="app.css" />
+<link rel="stylesheet" href="hero.css" />
+<link rel="stylesheet" href="theme-dark.css" />
+</head>
+<body>
+
+<div class="canvas">
+  <div class="frame-wrap">
+    <div class="frame-label">
+      <span class="idx">02</span>
+      <span>Extraction Workspace — hero</span>
+      <span class="frame-size">1440 × 900</span>
+    </div>
+
+    <div class="frame">
+
+      <!-- ═══ Sidebar ═══ -->
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">
+            <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <g fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12.6 9.4 16 4.6 19.4 9.4" />
+                <path d="M7.9 13.8 3.4 7.2 7.9 9.6" />
+                <path d="M24.1 13.8 28.6 7.2 24.1 9.6" />
+                <path d="M11.2 9.4h9.6a3.4 3.4 0 0 1 3.4 3.4v11.2a3.4 3.4 0 0 1-3.4 3.4h-9.6a3.4 3.4 0 0 1-3.4-3.4V12.8A3.4 3.4 0 0 1 11.2 9.4Z" />
+                <rect x="9.8" y="15.6" width="4.8" height="3.4" rx="1.2" transform="rotate(-8 12.2 17.3)" />
+                <rect x="17.4" y="15.6" width="4.8" height="3.4" rx="1.2" transform="rotate(8 19.8 17.3)" />
+                <path d="M12.8 22.6h6.4" />
+              </g>
+            </svg>
+          </div>
+          <div class="col">
+            <span class="brand-name">Optimus</span>
+            <span class="brand-tag">Document extraction</span>
+          </div>
+        </div>
+
+        <nav class="nav-group">
+          <div class="nav-label">Workspace</div>
+          <a class="nav-item is-active">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>
+            </svg>
+            Extract
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>
+            </svg>
+            Library
+            <span class="count">128</span>
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
+              <path d="m3.3 7.5 8.7 5 8.7-5"/><path d="M12 22V12.5"/>
+            </svg>
+            Batches
+          </a>
+        </nav>
+
+        <nav class="nav-group">
+          <div class="nav-label">Configure</div>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5a2 2 0 0 0 2 2h1"/>
+              <path d="M16 3h1a2 2 0 0 1 2 2v5a2 2 0 0 0 2 2 2 2 0 0 0-2 2v5a2 2 0 0 1-2 2h-1"/>
+            </svg>
+            Schemas
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="15" y="15" width="6" height="6" rx="1.6"/>
+              <path d="M9 6h6a3 3 0 0 1 3 3v6"/>
+            </svg>
+            Pipelines
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/>
+              <path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>
+            </svg>
+            Cache
+            <span class="count">14</span>
+          </a>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="plan-card">
+            <div class="row">
+              <span class="name">Monthly pages</span>
+              <span class="mono" style="font-size:11px;color:var(--text-3)">6.2k / 10k</span>
+            </div>
+            <div class="plan-bar"><span></span></div>
+            <div class="plan-note">Resets in 12 days</div>
+          </div>
+
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6h8"/><path d="M16 6h4"/><circle cx="14" cy="6" r="2"/>
+              <path d="M4 12h4"/><path d="M12 12h8"/><circle cx="10" cy="12" r="2"/>
+              <path d="M4 18h8"/><path d="M16 18h4"/><circle cx="14" cy="18" r="2"/>
+            </svg>
+            Settings
+          </a>
+
+          <div class="user">
+            <span class="avatar">JD</span>
+            <div class="col grow">
+              <span class="user-name">Jordan Diaz</span>
+              <span class="user-mail">jordan@acme.io</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- ═══ Main ═══ -->
+      <div class="main">
+
+        <!-- Top bar -->
+        <header class="topbar">
+          <div class="doc-chip">
+            <div class="doc-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7Z"/>
+                <path d="M14 2v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/>
+              </svg>
+            </div>
+            <div class="col grow">
+              <span class="doc-name truncate">invoice_2024_acme.pdf</span>
+              <span class="doc-meta">2 pages · 1.2 MB · uploaded just now</span>
+            </div>
+          </div>
+
+          <span class="chip chip-success"><span class="dot"></span>Text PDF</span>
+          <span class="chip chip-accent"><span class="dot"></span>98% confidence</span>
+
+          <div class="spacer"></div>
+
+          <button class="icon-btn" title="Search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/>
+            </svg>
+          </button>
+          <button class="btn">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/>
+              <path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/>
+            </svg>
+            Re-run
+          </button>
+          <button class="btn btn-primary">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>
+            </svg>
+            Export
+          </button>
+
+          <span class="divider-v" style="height: 24px"></span>
+
+          <label class="theme-switch" title="Switch theme">
+            <input type="checkbox" id="theme-switch" aria-label="Dark mode" />
+            <span class="ts-track">
+              <span class="ts-knob">
+                <svg class="ts-ico ts-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" />
+                </svg>
+                <svg class="ts-ico ts-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />
+                </svg>
+              </span>
+            </span>
+          </label>
+        </header>
+
+        <!-- Pipeline strip -->
+        <div class="pipestrip">
+          <div class="phase">
+            <span class="phase-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+            <span class="phase-name">Ingest</span><span class="phase-time">412 ms</span>
+          </div>
+          <span class="phase-sep"></span>
+          <div class="phase">
+            <span class="phase-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+            <span class="phase-name">Schema</span><span class="phase-time">1.9 s</span>
+          </div>
+          <span class="phase-sep"></span>
+          <div class="phase">
+            <span class="phase-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+            <span class="phase-name">Compile</span><span class="phase-time">6.2 s</span>
+          </div>
+          <span class="phase-sep"></span>
+          <div class="phase">
+            <span class="phase-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+            <span class="phase-name">Extract</span><span class="phase-time">148 ms</span>
+          </div>
+
+          <div class="spacer"></div>
+          <span class="chip mono">layout 9f3c…a1b2</span>
+          <span class="chip chip-success"><span class="dot"></span>Cached</span>
+        </div>
+
+        <!-- Workspace -->
+        <div class="workspace">
+
+          <!-- Viewer -->
+          <section class="viewer">
+            <div class="viewer-bar">
+              <span class="seg">
+                <span class="seg-item is-active">Page 1</span>
+                <span class="seg-item">Page 2</span>
+              </span>
+              <span class="chip">1 of 2</span>
+              <div class="spacer"></div>
+              <span class="chip chip-accent"><span class="dot"></span>Highlights on</span>
+              <button class="icon-btn" title="Zoom out">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14"/></svg>
+              </button>
+              <span class="mono" style="font-size:11.5px;color:var(--text-3);min-width:34px;text-align:center">100%</span>
+              <button class="icon-btn" title="Zoom in">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+              </button>
+            </div>
+
+            <div class="viewer-stage scroll">
+              <article class="doc-page">
+                <div class="doc-head">
+                  <div class="doc-brand">
+                    <div class="doc-logo">A</div>
+                    <div class="col">
+                      <span class="doc-co"><mark class="hl hl-d">ACME Supply Co.</mark></span>
+                      <span class="doc-addr">1200 Market Street, Suite 400 · San Francisco, CA 94103</span>
+                    </div>
+                  </div>
+                  <div class="doc-title">INVOICE</div>
+                </div>
+
+                <div class="doc-rule"></div>
+
+                <div class="doc-grid">
+                  <div class="doc-field">
+                    <span class="k">Invoice number</span>
+                    <span class="v"><mark class="hl hl-a">INV-2024-0873</mark></span>
+                  </div>
+                  <div class="doc-field">
+                    <span class="k">Issue date</span>
+                    <span class="v"><mark class="hl hl-b">March 14, 2024</mark></span>
+                  </div>
+                  <div class="doc-field">
+                    <span class="k">Bill to</span>
+                    <span class="v"><mark class="hl hl-d">Northwind Traders, Inc.</mark></span>
+                  </div>
+                  <div class="doc-field">
+                    <span class="k">Due date</span>
+                    <span class="v"><mark class="hl hl-b">April 13, 2024</mark></span>
+                  </div>
+                  <div class="doc-field">
+                    <span class="k">Purchase order</span>
+                    <span class="v"><mark class="hl hl-a">PO-88213</mark></span>
+                  </div>
+                  <div class="doc-field">
+                    <span class="k">Payment terms</span>
+                    <span class="v">Net 30</span>
+                  </div>
+                </div>
+
+                <div class="doc-h">Line items</div>
+                <table class="doc-table">
+                  <thead>
+                    <tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>Widget Pro 3000</td><td class="num">4</td><td class="num">$249.00</td><td class="num">$996.00</td></tr>
+                    <tr><td>Mounting bracket, steel</td><td class="num">8</td><td class="num">$36.50</td><td class="num">$292.00</td></tr>
+                    <tr><td>Extended warranty (2 yr)</td><td class="num">4</td><td class="num">$120.00</td><td class="num">$480.00</td></tr>
+                    <tr><td>On-site installation</td><td class="num">1</td><td class="num">$1,216.00</td><td class="num">$1,216.00</td></tr>
+                  </tbody>
+                </table>
+
+                <div class="doc-totals">
+                  <table>
+                    <tr><td>Subtotal</td><td>$2,984.00</td></tr>
+                    <tr><td>Tax (8.5%)</td><td><mark class="hl hl-c">$253.64</mark></td></tr>
+                    <tr class="grand"><td>Total due</td><td><mark class="hl hl-c">$3,237.64</mark></td></tr>
+                  </table>
+                </div>
+              </article>
+            </div>
+
+            <div class="viewer-foot">
+              <span class="legend-item"><span class="legend-swatch swatch-a"></span>Identifiers</span>
+              <span class="legend-item"><span class="legend-swatch swatch-b"></span>Dates</span>
+              <span class="legend-item"><span class="legend-swatch swatch-c"></span>Amounts</span>
+              <span class="legend-item"><span class="legend-swatch swatch-d"></span>Parties</span>
+              <div class="spacer"></div>
+              <span class="legend-item" style="color:var(--muted)">12 fields · 4 line items highlighted</span>
+            </div>
+          </section>
+
+          <!-- Inspector -->
+          <aside class="inspector">
+            <div class="inspector-head">
+              <div class="row row-gap-2">
+                <div class="col grow">
+                  <span class="inspector-title">Extracted data</span>
+                  <span class="inspector-sub">12 fields · 4 line items · 98% confidence</span>
+                </div>
+                <span class="tag tag-exact">Verified</span>
+              </div>
+            </div>
+
+            <div class="inspector-body scroll">
+              <div class="section">
+                <span class="section-title">Key fields</span>
+                <span class="count count-accent">12</span>
+              </div>
+
+              <div class="kv-grid">
+                <div class="kv" style="--kv-hue: var(--hl-indigo)">
+                  <div class="kv-label">Invoice number</div>
+                  <div class="kv-value">INV-2024-0873</div>
+                  <div class="kv-foot"><span class="tag tag-exact">Exact</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-indigo)">
+                  <div class="kv-label">PO number</div>
+                  <div class="kv-value">PO-88213</div>
+                  <div class="kv-foot"><span class="tag tag-exact">Exact</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-emerald)">
+                  <div class="kv-label">Issue date</div>
+                  <div class="kv-value">2024-03-14</div>
+                  <div class="kv-foot"><span class="tag tag-heur">Normalized</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-emerald)">
+                  <div class="kv-label">Due date</div>
+                  <div class="kv-value">2024-04-13</div>
+                  <div class="kv-foot"><span class="tag tag-heur">Normalized</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-sky)">
+                  <div class="kv-label">Vendor</div>
+                  <div class="kv-value">ACME Supply Co.</div>
+                  <div class="kv-foot"><span class="tag tag-exact">Exact</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-sky)">
+                  <div class="kv-label">Customer</div>
+                  <div class="kv-value">Northwind Traders, Inc.</div>
+                  <div class="kv-foot"><span class="tag tag-heur">Normalized</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-amber)">
+                  <div class="kv-label">Subtotal</div>
+                  <div class="kv-value">$2,984.00</div>
+                  <div class="kv-foot"><span class="tag tag-exact">Exact</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-amber)">
+                  <div class="kv-label">Tax</div>
+                  <div class="kv-value">$253.64</div>
+                  <div class="kv-foot"><span class="tag tag-heur">Computed</span></div>
+                </div>
+                <div class="kv" style="--kv-hue: var(--hl-amber)">
+                  <div class="kv-label">Total due</div>
+                  <div class="kv-value">$3,237.64</div>
+                  <div class="kv-foot"><span class="tag tag-exact">Exact</span></div>
+                </div>
+                <div class="kv">
+                  <div class="kv-label">Currency</div>
+                  <div class="kv-value">USD</div>
+                  <div class="kv-foot"><span class="tag">Inferred</span></div>
+                </div>
+                <div class="kv">
+                  <div class="kv-label">Payment terms</div>
+                  <div class="kv-value">Net 30</div>
+                  <div class="kv-foot"><span class="tag">Inferred</span></div>
+                </div>
+                <div class="kv">
+                  <div class="kv-label">Notes</div>
+                  <div class="kv-value kv-empty">—</div>
+                  <div class="kv-foot"><span class="tag tag-fuzzy">Missing</span></div>
+                </div>
+              </div>
+
+              <div class="section">
+                <span class="section-title">Line items</span>
+                <span class="count count-accent">4</span>
+              </div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td class="strong">Widget Pro 3000</td><td class="num">4</td><td class="num">249.00</td><td class="num">996.00</td></tr>
+                    <tr><td class="strong">Mounting bracket, steel</td><td class="num">8</td><td class="num">36.50</td><td class="num">292.00</td></tr>
+                    <tr><td class="strong">Extended warranty (2 yr)</td><td class="num">4</td><td class="num">120.00</td><td class="num">480.00</td></tr>
+                    <tr><td class="strong">On-site installation</td><td class="num">1</td><td class="num">1,216.00</td><td class="num">1,216.00</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="section">
+                <span class="section-title">Raw output</span>
+              </div>
+              <details class="raw">
+                <summary>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+                  JSON · 1.4 KB
+                </summary>
+<pre class="raw-body">{
+  "invoice_number": "INV-2024-0873",
+  "issue_date": "2024-03-14",
+  "due_date": "2024-04-13",
+  "vendor": "ACME Supply Co.",
+  "customer": "Northwind Traders, Inc.",
+  "purchase_order": "PO-88213",
+  "currency": "USD",
+  "subtotal": 2984.00,
+  "tax": 253.64,
+  "total": 3237.64,
+  "payment_terms": "Net 30",
+  "transactions": [ /* 4 line items */ ]
+}</pre>
+              </details>
+            </div>
+
+            <div class="inspector-foot">
+              <button class="btn btn-primary btn-sm grow">
+                <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>
+                </svg>
+                Export CSV
+              </button>
+              <button class="btn btn-sm">JSON</button>
+              <button class="btn btn-sm">
+                <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>
+                </svg>
+                Copy
+              </button>
+            </div>
+          </aside>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

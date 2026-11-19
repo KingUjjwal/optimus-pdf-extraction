@@ -1,0 +1,113 @@
+/* ==========================================================================
+   Optimus — Dark theme
+   Activated by the theme switch (`#theme-switch`), or by putting
+   class="theme-dark" on <html> for a static dark page.
+
+   Link this file AFTER tokens.css / components.css / hero.css.
+   No component or layout rule is redefined here except the document page's
+   own scoped palette.
+   ========================================================================== */
+
+:root:has(#theme-switch:checked),
+:root.theme-dark {
+  /* ── Surfaces ──────────────────────────────────────────────── */
+  --canvas:         #0a0e16;
+  --canvas-glow:    rgba(99, 102, 241, 0.18);
+  --surface:        #111725;
+  --surface-2:      #161d2c;
+  --surface-3:      #1d2638;
+  --surface-raised: #232e44;
+  --surface-hover:  #1b2436;
+  --rail:           #0d1220;
+  --stage:          #0b101b;
+
+  /* ── Ink ───────────────────────────────────────────────────── */
+  --text:      #e7eaf1;
+  --text-2:    #b3bccd;
+  --text-3:    #8e99ac;
+  --muted:     #6c788c;
+  --on-accent: #ffffff;
+
+  /* ── Lines ─────────────────────────────────────────────────── */
+  --border:        rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-focus:  rgba(129, 140, 248, 0.65);
+
+  /* ── Accent (indigo) ───────────────────────────────────────── */
+  --accent:        #6366f1;
+  --accent-hover:  #7c83f5;
+  --accent-ink:    #b8c0ff;
+  --accent-soft:   rgba(99, 102, 241, 0.18);
+  --accent-soft-2: rgba(129, 140, 248, 0.30);
+  --accent-border: rgba(129, 140, 248, 0.30);
+
+  /* ── Brand tile (dark: azure gradient) ─────────────────────── */
+  --brand-bg:     linear-gradient(140deg, #38bdf8, #0ea5e9 48%, #0284c7);
+  --brand-fg:     #ffffff;
+  --brand-ring:   rgba(255, 255, 255, 0.18);
+  --brand-shadow: rgba(2, 132, 199, 0.40);
+  --brand-sheen:  rgba(255, 255, 255, 0.38);
+
+  /* ── Semantic ──────────────────────────────────────────────── */
+  --success:        #4ade80;
+  --success-soft:   rgba(74, 222, 128, 0.13);
+  --success-border: rgba(74, 222, 128, 0.28);
+  --warning:        #fbbf24;
+  --warning-soft:   rgba(251, 191, 36, 0.13);
+  --warning-border: rgba(251, 191, 36, 0.28);
+  --danger:         #f87171;
+  --danger-soft:    rgba(248, 113, 113, 0.13);
+  --danger-border:  rgba(248, 113, 113, 0.28);
+  --info:           #38bdf8;
+  --info-soft:      rgba(56, 189, 248, 0.13);
+  --info-border:    rgba(56, 189, 248, 0.28);
+
+  /* ── Highlight hues (legend + field cards on dark chrome) ──── */
+  --hl-indigo:      #a5b4fc;
+  --hl-indigo-soft: rgba(99, 102, 241, 0.22);
+  --hl-emerald:      #5eead4;
+  --hl-emerald-soft: rgba(45, 212, 191, 0.18);
+  --hl-amber:      #fcd34d;
+  --hl-amber-soft: rgba(251, 191, 36, 0.18);
+  --hl-sky:      #7dd3fc;
+  --hl-sky-soft: rgba(56, 189, 248, 0.18);
+
+  /* ── Shadows ───────────────────────────────────────────────── */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.40);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.50), 0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.55), 0 2px 4px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.60), 0 4px 12px rgba(0, 0, 0, 0.40);
+  --ring-accent: 0 0 0 3px rgba(99, 102, 241, 0.30);
+}
+
+/* ── Document page: dimmed "night mode" sheet ──────────────────
+   Same layout as light; only the scoped paper palette changes.  */
+:root:has(#theme-switch:checked) .doc-page,
+:root.theme-dark .doc-page {
+  background: #161e2e;
+  border-color: rgba(255, 255, 255, 0.08);
+  color: #aab6c9;
+
+  --text:    #e6ebf5;
+  --text-2:  #aab6c9;
+  --text-3:  #7b8798;
+  --muted:   #647084;
+  --border:  rgba(255, 255, 255, 0.08);
+  --hl-indigo:  #a5b4fc;   --hl-indigo-soft:  rgba(99, 102, 241, 0.24);
+  --hl-emerald: #5eead4;   --hl-emerald-soft: rgba(45, 212, 191, 0.20);
+  --hl-amber:   #fcd34d;   --hl-amber-soft:   rgba(251, 191, 36, 0.20);
+  --hl-sky:     #7dd3fc;   --hl-sky-soft:     rgba(56, 189, 248, 0.20);
+}
+/* The company mark is a dark tile on white paper — lift it on dark. */
+:root:has(#theme-switch:checked) .doc-page .doc-logo,
+:root.theme-dark .doc-page .doc-logo { background: #26324b; color: #e6ebf5; }
+
+/* Raw JSON block: sink it below the surrounding surfaces. */
+:root:has(#theme-switch:checked) .raw-body,
+:root.theme-dark .raw-body {
+  background: #0a0f1a;
+  border-color: rgba(255, 255, 255, 0.08);
+  color: #c7d2fe;
+}
+:root:has(#theme-switch:checked) .raw > summary,
+:root.theme-dark .raw > summary { background: var(--surface-2); }

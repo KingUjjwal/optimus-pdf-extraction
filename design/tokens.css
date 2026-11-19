@@ -1,0 +1,128 @@
+/* ==========================================================================
+   Optimus — Design tokens
+   Clean light "SaaS" direction. Every value used in a screen should come from
+   here. Swap this block to produce a variant (e.g. a dark theme).
+   ========================================================================== */
+
+:root {
+  /* ── Surfaces ──────────────────────────────────────────────── */
+  --canvas:        #eef1f5;
+  --canvas-glow:   rgba(79, 70, 229, 0.06);
+  --surface:       #ffffff;
+  --surface-2:     #f8fafc;
+  --surface-3:     #f1f5f9;
+  --surface-raised: #ffffff;   /* active segment / lifted control */
+  --surface-hover: #f4f6fa;
+  --rail:          #f8fafc;    /* sidebar */
+  --stage:         #f1f5f9;    /* document viewer backdrop */
+
+  /* ── Ink ───────────────────────────────────────────────────── */
+  --text:    #0f172a;
+  --text-2:  #475569;
+  --text-3:  #64748b;
+  --muted:   #94a3b8;
+  --on-accent: #ffffff;
+
+  /* ── Lines ─────────────────────────────────────────────────── */
+  --border:        #e6eaf0;
+  --border-strong: #d7dde6;
+  --border-focus:  #a5b4fc;
+
+  /* ── Accent (indigo) ───────────────────────────────────────── */
+  --accent:        #4f46e5;
+  --accent-hover:  #4338ca;
+  --accent-ink:    #3730a3;
+  --accent-soft:   #eef0fe;
+  --accent-soft-2: #e0e3fd;
+  --accent-border: #e0e3fd;
+
+  /* ── Brand tile (light: engraved azure on white) ───────────── */
+  --brand-bg:     #ffffff;
+  --brand-fg:     #0284c7;
+  --brand-ring:   rgba(15, 23, 42, 0.10);
+  --brand-shadow: rgba(2, 132, 199, 0.20);
+  --brand-sheen:  rgba(2, 132, 199, 0.10);
+
+  /* ── Semantic ──────────────────────────────────────────────── */
+  --success:        #15803d;
+  --success-soft:   #e9f7ef;
+  --success-border: #cdeadb;
+  --warning:        #b45309;
+  --warning-soft:   #fdf3e3;
+  --warning-border: #f6e2c3;
+  --danger:         #b91c1c;
+  --danger-soft:    #fdecec;
+  --danger-border:  #f6d4d4;
+  --info:           #0369a1;
+  --info-soft:      #e6f3fb;
+  --info-border:    #cfe7f5;
+
+  /* ── Highlight hues (document → field mapping) ─────────────── */
+  --hl-indigo:      #4f46e5;
+  --hl-indigo-soft: #eef0fe;
+  --hl-emerald:      #0f766e;
+  --hl-emerald-soft: #e6f4f1;
+  --hl-amber:      #b45309;
+  --hl-amber-soft: #fdf3e3;
+  --hl-sky:      #0369a1;
+  --hl-sky-soft: #e6f3fb;
+
+  /* ── Radii ─────────────────────────────────────────────────── */
+  --r-xs:   4px;
+  --r-sm:   6px;
+  --r-md:   8px;
+  --r-lg:   12px;
+  --r-xl:   16px;
+  --r-2xl:  20px;
+  --r-full: 999px;
+
+  /* ── Shadows ───────────────────────────────────────────────── */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.07), 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-md: 0 4px 14px rgba(16, 24, 40, 0.08), 0 2px 4px rgba(16, 24, 40, 0.04);
+  --shadow-lg: 0 18px 44px rgba(16, 24, 40, 0.14), 0 4px 12px rgba(16, 24, 40, 0.06);
+  --ring-accent: 0 0 0 3px rgba(79, 70, 229, 0.16);
+
+  /* ── Typography ────────────────────────────────────────────── */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", ui-monospace, Consolas, monospace;
+
+  --fs-2xs: 10.5px;
+  --fs-xs:  11.5px;
+  --fs-sm:  12.5px;
+  --fs-md:  13.5px;
+  --fs-base: 15px;
+  --fs-lg:  17px;
+  --fs-xl:  20px;
+  --fs-2xl: 26px;
+  --fs-3xl: 32px;
+
+  --fw-regular:  400;
+  --fw-medium:   500;
+  --fw-semibold: 600;
+  --fw-bold:     700;
+
+  --lh-tight: 1.25;
+  --lh-snug:  1.45;
+  --lh-base:  1.6;
+
+  --tracking-tight: -0.015em;
+  --tracking-wide:  0.04em;
+
+  /* ── Spacing (4px base) ────────────────────────────────────── */
+  --s-1:  4px;
+  --s-2:  8px;
+  --s-3:  12px;
+  --s-4:  16px;
+  --s-5:  20px;
+  --s-6:  24px;
+  --s-7:  32px;
+  --s-8:  40px;
+  --s-9:  48px;
+  --s-10: 64px;
+
+  /* ── Motion ────────────────────────────────────────────────── */
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --t-fast: 120ms;
+  --t-base: 180ms;
+}

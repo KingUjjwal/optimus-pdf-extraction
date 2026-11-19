@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048" width="2048" height="2048" role="img" aria-label="Optimus">
+  <defs>
+    <radialGradient id="opt-light-sheen" cx="0.22" cy="0" r="1">
+      <stop offset="0" stop-color="#0284c7" stop-opacity="0.10"/>
+      <stop offset="0.6" stop-color="#0284c7" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="2048" height="2048" rx="464" fill="#ffffff"/>
+  <rect width="2048" height="2048" rx="464" fill="url(#opt-light-sheen)"/>
+  <rect x="4" y="4" width="2040" height="2040" rx="460" fill="none" stroke="#0f172a" stroke-opacity="0.10" stroke-width="8"/>
+
+  <g transform="translate(1024 1024) scale(64) translate(-16 -16)" fill="none" stroke="#0284c7" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12.6 9.4 16 4.6 19.4 9.4"/>
+    <path d="M7.9 13.8 3.4 7.2 7.9 9.6"/>
+    <path d="M24.1 13.8 28.6 7.2 24.1 9.6"/>
+    <path d="M11.2 9.4h9.6a3.4 3.4 0 0 1 3.4 3.4v11.2a3.4 3.4 0 0 1-3.4 3.4h-9.6a3.4 3.4 0 0 1-3.4-3.4V12.8A3.4 3.4 0 0 1 11.2 9.4Z"/>
+    <rect x="9.8" y="15.6" width="4.8" height="3.4" rx="1.2" transform="rotate(-8 12.2 17.3)"/>
+    <rect x="17.4" y="15.6" width="4.8" height="3.4" rx="1.2" transform="rotate(8 19.8 17.3)"/>
+    <path d="M12.8 22.6h6.4"/>
+  </g>
+</svg>
