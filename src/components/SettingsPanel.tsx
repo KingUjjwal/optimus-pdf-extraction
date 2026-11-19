@@ -83,7 +83,10 @@ export default function SettingsPanel({ cacheDir, addLog }: Props) {
             type="number"
             class="input"
             value={maxTokens()}
-            onInput={(e) => setMaxTokens(parseInt(e.currentTarget.value) || 4096)}
+            onInput={(e) => {
+              const v = parseInt(e.currentTarget.value, 10);
+              setMaxTokens(Number.isFinite(v) ? Math.min(16384, Math.max(1, v)) : 4096);
+            }}
           />
         </div>
 

@@ -90,6 +90,10 @@ export default function App() {
   const [pipelineSteps, setPipelineSteps] = createSignal<{ type: string; payload: Record<string, unknown>; ts: number }[]>([]);
   const [cacheEntries, setCacheEntries] = createSignal<CacheEntry[]>([]);
   const [extractionSchema, setExtractionSchema] = createSignal<string>('{"invoice_number":"string","date":"string","total":"string"}');
+  // Tracks whether the user (or an explicit inference) actually chose a schema.
+  // Until then we pass `null` so the backend infers a schema for the document
+  // instead of forcing the invoice default onto every new PDF.
+  const [schemaDirty, setSchemaDirty] = createSignal(false);
   const [cacheDir, setCacheDir] = createSignal<string>("optimus_cache");
   const [processing, setProcessing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -97,8 +101,16 @@ export default function App() {
   const [llmCallRecords, setLlmCallRecords] = createSignal<LlmCallRecord[]>([]);
   const [logOpen, setLogOpen] = createSignal(true);
 
+  let disposed = false;
+  let unlisten: import("@tauri-apps/api/event").UnlistenFn | null = null;
+
   function addLog(msg: string) {
     setLogs((prev) => [...prev.slice(-500), msg]);
+  }
+
+  function handleSchemaChange(schema: string) {
+    setExtractionSchema(schema);
+    setSchemaDirty(true);
   }
 
   function handleEvent(type: string, payload: Record<string, unknown>) {
@@ -161,7 +173,7 @@ export default function App() {
     }
     if (type === "schema-inferred") {
       addLog(`Schema inferred via ${payload.provider}${payload.fallback ? " (fallback)" : ""}`);
-      if (payload.schema) setExtractionSchema(payload.schema as string);
+      if (payload.schema) handleSchemaChange(payload.schema as string);
     }
     if (type === "code-generated") {
       addLog(`Code generated: ${payload.size_bytes} bytes for layout ${(payload.layout_id as string || "").slice(0, 16)}`);
@@ -185,7 +197,7 @@ export default function App() {
     setProcessing(true);
     addLog(`Processing: ${path}`);
     try {
-      const result = await extractDocument(path, cacheDir(), extractionSchema());
+      const result = await extractDocument(path, cacheDir(), schemaDirty() ? extractionSchema() : null);
       setLatestRecord(result.record);
       setLatestSpans(result.spans);
       if (result.was_cached) {
@@ -203,6 +215,7 @@ export default function App() {
   async function refreshCache(dir = cacheDir()) {
     try {
       const entries = await getCacheList(dir);
+      if (disposed) return;
       setCacheEntries(entries);
     } catch (_) {
       /* offline */
@@ -234,21 +247,36 @@ export default function App() {
     return "pending";
   }
 
-  let unlisten: import("@tauri-apps/api/event").UnlistenFn | null = null;
   onMount(async () => {
-    onPipelineEvent(handleEvent).then((u) => (unlisten = u));
+    onPipelineEvent(handleEvent)
+      .then((u) => {
+        // The component may have unmounted before the listeners finished
+        // registering; unlisten immediately instead of leaking them.
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch((e) => {
+        if (!disposed) addLog(`Failed to register pipeline listeners: ${e}`);
+      });
 
     try {
       const baseDir = await appDataDir();
+      if (disposed) return;
       const resolvedCacheDir = await join(baseDir, "optimus_cache");
+      if (disposed) return;
       setCacheDir(resolvedCacheDir);
       refreshCache(resolvedCacheDir);
     } catch (e) {
+      if (disposed) return;
       addLog(`Failed to resolve appDataDir: ${e}`);
       refreshCache();
     }
   });
-  onCleanup(() => unlisten?.());
+  onCleanup(() => {
+    disposed = true;
+    unlisten?.();
+    unlisten = null;
+  });
 
   const stats = () => headerStats(latestRecord(), latestSpans());
 
@@ -356,10 +384,14 @@ export default function App() {
         </Show>
 
         <div class="tab-content-enter">
-          {activeTab() === "wizard" && (
+          {/* Keep the wizard mounted across tab switches so its local step
+              state, ingest result and compile state survive. Hidden panels use
+              display:none, so they take no layout space and receive no
+              pointer events. */}
+          <div style={{ display: activeTab() === "wizard" ? "block" : "none" }}>
             <Wizard
               schema={extractionSchema()}
-              onSchemaChange={setExtractionSchema}
+              onSchemaChange={handleSchemaChange}
               latestSpans={latestSpans}
               latestDocumentPath={latestDocumentPath}
               latestRecord={latestRecord}
@@ -369,7 +401,7 @@ export default function App() {
               checkCacheForLayout={checkCacheForLayout}
               cacheDir={cacheDir()}
             />
-          )}
+          </div>
           {activeTab() === "ingest" && (
             <PdfDropZone onFileDrop={processPdf} spans={latestSpans()} processing={processing()} />
           )}
@@ -385,15 +417,15 @@ export default function App() {
           {activeTab() === "schema" && (
             <SchemaEditor
               schema={extractionSchema()}
-              onSchemaChange={setExtractionSchema}
+              onSchemaChange={handleSchemaChange}
               onInfer={async (customPrompt) => {
                 const spans = latestSpans();
                 if (spans.length === 0) {
                   addLog("No spans loaded. Drop a PDF first.");
                   throw new Error("No spans loaded — process a PDF first");
                 }
-                const inferred = await discoverSchema(JSON.stringify(spans), customPrompt);
-                setExtractionSchema(inferred);
+                const inferred = await discoverSchema(JSON.stringify(spans), cacheDir(), customPrompt);
+                handleSchemaChange(inferred);
                 addLog("Schema inferred from document spans");
               }}
             />
@@ -402,14 +434,22 @@ export default function App() {
             <CacheBrowser
               entries={cacheEntries()}
               onClear={async () => {
-                await clearCache(cacheDir());
-                addLog("Cache cleared");
-                refreshCache();
+                try {
+                  await clearCache(cacheDir());
+                  addLog("Cache cleared");
+                  refreshCache();
+                } catch (e) {
+                  addLog(`Clear cache failed: ${e}`);
+                }
               }}
               onDelete={async (id) => {
-                await deleteCacheEntry(id, cacheDir());
-                addLog(`Deleted cache entry ${id.slice(0, 16)}`);
-                refreshCache();
+                try {
+                  await deleteCacheEntry(id, cacheDir());
+                  addLog(`Deleted cache entry ${id.slice(0, 16)}`);
+                  refreshCache();
+                } catch (e) {
+                  addLog(`Delete cache entry failed: ${e}`);
+                }
               }}
             />
           )}

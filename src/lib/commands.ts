@@ -23,9 +23,10 @@ export async function extractDocument(
 
 export async function discoverSchema(
   spansJson: string,
+  cacheDir: string,
   customPrompt?: string,
 ): Promise<string> {
-  return invoke("discover_schema_command", { spansJson, customPrompt });
+  return invoke("discover_schema_command", { spansJson, customPrompt, cacheDir });
 }
 
 export async function compileModule(
@@ -80,8 +81,10 @@ export async function ingestDocument(
 export async function inferSchemaLLM(
   grid: string,
   spansJson: string,
+  cacheDir: string,
+  customPrompt?: string,
 ): Promise<SchemaInferenceResult> {
-  return invoke("infer_schema_llm_command", { grid, spansJson });
+  return invoke("infer_schema_llm_command", { grid, spansJson, customPrompt, cacheDir });
 }
 
 export async function compileModuleLLM(

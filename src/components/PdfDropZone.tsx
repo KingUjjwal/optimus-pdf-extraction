@@ -14,11 +14,14 @@ export default function PdfDropZone(props: Props) {
   const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
 
   onMount(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    // Tauri v2: HTML5 File objects don't carry a real path; the webview's
-    // drag-drop event provides actual filesystem paths.
+    // Tauri v2: HTML5 File objects don't carry a real path. The native
+    // drag-drop handler (`dragDropEnabled: true` in tauri.conf.json) is the
+    // only source of filesystem paths, so the drop zone relies on it.
     getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (disposed) return;
         const payload = event.payload;
         if (payload.type === "over" || payload.type === "enter") {
           setDragOver(true);
@@ -33,9 +36,18 @@ export default function PdfDropZone(props: Props) {
         }
       })
       .then((u) => {
-        unlisten = u;
+        // Unmounted before registration finished: unlisten immediately.
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch(() => {
+        /* browser preview / non-Tauri context: click-to-browse still works */
       });
-    onCleanup(() => unlisten?.());
+    onCleanup(() => {
+      disposed = true;
+      unlisten?.();
+      unlisten = undefined;
+    });
   });
 
   async function handleBrowse() {
@@ -58,13 +70,11 @@ export default function PdfDropZone(props: Props) {
   }
 
   function handleDrop(e: DragEvent) {
+    // Native Tauri drag-drop delivers real filesystem paths via
+    // `onDragDropEvent`; HTML5 File objects do not, so never treat a filename
+    // as a path here.
     e.preventDefault();
     setDragOver(false);
-    const files = e.dataTransfer?.files;
-    if (files && files.length > 0) {
-      const path = (files[0] as unknown as { path?: string }).path || files[0].name;
-      setSelectedPath(path);
-    }
   }
 
   function handleSubmit() {

@@ -5,7 +5,7 @@ import Step0_Upload from "./Step0_Upload";
 import Step2_Schema from "./Step2_Schema";
 import Step3_Compile from "./Step3_Compile";
 import Step4_Extract from "./Step4_Extract";
-import { compileModuleLLM, extractCached, inferSchemaLLM } from "../lib/commands";
+import { compileModuleLLM, deleteCacheEntry, extractCached, inferSchemaLLM } from "../lib/commands";
 
 interface Props {
   schema: string;
@@ -57,6 +57,9 @@ export default function Wizard(props: Props) {
   const [compileError, setCompileError] = createSignal<string | undefined>();
   const [fieldConfidence, setFieldConfidence] = createSignal<Record<string, string>>({});
   const [isCached, setIsCached] = createSignal(false);
+  // Overrides the ingest snapshot's `is_cached` once the user recompiles or
+  // deletes the cached format, so the Compile step becomes actionable again.
+  const [cacheOverride, setCacheOverride] = createSignal<boolean | null>(null);
 
   const [ingestResult, setIngestResult] = createSignal<IngestFullResult | null>(null);
 
@@ -69,12 +72,13 @@ export default function Wizard(props: Props) {
   }
 
   function wizardIsCached(): boolean {
-    return ingestResult()?.is_cached ?? isCached();
+    return cacheOverride() ?? ingestResult()?.is_cached ?? isCached();
   }
 
   function handleIngested(result: IngestFullResult) {
     setIngestResult(result);
     setIsCached(result.is_cached);
+    setCacheOverride(null);
     setCompileError(undefined);
     updateStepStatus("step0", "completed");
     updateStepStatus("step2", "active");
@@ -101,7 +105,7 @@ export default function Wizard(props: Props) {
 
     setInferring(true);
     try {
-      const result = await inferSchemaLLM(grid, JSON.stringify(spans));
+      const result = await inferSchemaLLM(grid, JSON.stringify(spans), props.cacheDir, customPrompt);
       onSchemaChange(result.schema);
       addLog(
         `Schema inferred (${result.provider_used}, ${result.fallback ? "fallback" : "LLM"}, ${result.token_usage.estimated_cost_cents} cents)`
@@ -142,6 +146,7 @@ export default function Wizard(props: Props) {
         ingestResult()?.flat_graph
       );
       setIsCached(false);
+      setCacheOverride(false);
       const fixInfo = result.llm_fix_attempts > 0 ? `, ${result.llm_fix_attempts} LLM fix(es)` : "";
       addLog(`Compiled ${result.size_bytes} bytes — ${result.compile_attempts} compile attempt(s), ${result.extraction_attempts} extraction attempt(s)${fixInfo} — ${result.token_usage.estimated_cost_cents} cents`);
       updateStepStatus("step3", "completed");
@@ -177,6 +182,25 @@ export default function Wizard(props: Props) {
       return false;
     } finally {
       setExtracting(false);
+    }
+  }
+
+  async function handleDeleteCache() {
+    const lid = wizardLayoutId();
+    if (!lid) {
+      addLog("No layout ID available. Upload a PDF first.");
+      return;
+    }
+    try {
+      await deleteCacheEntry(lid, props.cacheDir);
+      addLog(`Deleted cached format for ${lid.slice(0, 24)}`);
+      setCacheOverride(false);
+      setIsCached(false);
+      setCompileError(undefined);
+      updateStepStatus("step3", "pending");
+      updateStepStatus("step4", "pending");
+    } catch (e) {
+      addLog(`Delete cache failed: ${e}`);
     }
   }
 
@@ -261,6 +285,7 @@ export default function Wizard(props: Props) {
     setCompileError(undefined);
     setIngestResult(null);
     setIsCached(false);
+    setCacheOverride(null);
   }
 
   return (
@@ -287,6 +312,16 @@ export default function Wizard(props: Props) {
             <span class="wizard-summary-label">Schema</span>
             <span class="wizard-summary-value muted">{schemaSummary(props.schema)}</span>
           </div>
+          <Show when={wizardIsCached()}>
+            <button
+              class="cache-clear-btn"
+              style={{ "margin": "0", "background": "var(--danger)" }}
+              onClick={() => void handleDeleteCache()}
+              title="Delete the cached WASM + manifest for this layout so it can be recompiled"
+            >
+              Delete cached format
+            </button>
+          </Show>
         </div>
       </Show>
 
@@ -321,6 +356,7 @@ export default function Wizard(props: Props) {
             layoutId={wizardLayoutId()}
             isCached={wizardIsCached()}
             onCompile={handleCompile}
+            onDeleteCache={handleDeleteCache}
             onNext={goToNextStep}
             onBack={goToPrevStep}
             compiling={compiling()}

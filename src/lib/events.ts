@@ -1,6 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export function onPipelineEvent(
+export async function onPipelineEvent(
   cb: (type: string, payload: Record<string, unknown>) => void
 ): Promise<UnlistenFn> {
   const events: [string, string][] = [
@@ -22,6 +22,10 @@ export function onPipelineEvent(
     ["pipeline:llm-fix", "llm-fix"],
     ["cache:entry-deleted", "cache-entry-deleted"],
     ["llm:call", "llm-call"],
+    ["batch:start", "batch-start"],
+    ["batch:file-start", "batch-file-start"],
+    ["batch:file-done", "batch-file-done"],
+    ["batch:done", "batch-done"],
   ];
 
   function parsePayload(raw: unknown): Record<string, unknown> {
@@ -45,7 +49,20 @@ export function onPipelineEvent(
     listen<unknown>(eventName, (e) => cb(eventType, parsePayload(e.payload)))
   );
 
-  return Promise.all(listeners).then((unlisteners) => {
-    return () => unlisteners.forEach((u) => u());
-  });
+  // Promise.all would reject on the first failure and leave every listener that
+  // did register alive forever (the caller only receives a rejection). Settle
+  // everything, then either hand back a complete cleanup function or tear down
+  // the partial registration before surfacing the error.
+  const settled = await Promise.allSettled(listeners);
+  const unlisteners: UnlistenFn[] = [];
+  let failure: unknown = null;
+  for (const result of settled) {
+    if (result.status === "fulfilled") unlisteners.push(result.value);
+    else failure ??= result.reason;
+  }
+  if (failure) {
+    unlisteners.forEach((u) => u());
+    throw failure;
+  }
+  return () => unlisteners.forEach((u) => u());
 }

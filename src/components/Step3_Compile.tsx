@@ -4,6 +4,7 @@ interface Props {
   layoutId: string;
   isCached: boolean;
   onCompile: () => Promise<void>;
+  onDeleteCache: () => Promise<void>;
   onNext: () => void;
   onBack: () => void;
   compiling: boolean;
@@ -54,9 +55,9 @@ export default function Step3_Compile(props: Props) {
           <button
             class={`btn ${props.compileStatus === "error" ? "btn-danger" : props.compileStatus === "success" ? "btn-success" : "btn-secondary"}`}
             onClick={props.onCompile}
-            disabled={props.compiling || props.compileStatus === "success"}
+            disabled={props.compiling}
           >
-            {props.compiling ? "Compiling…" : props.compileStatus === "success" ? "Compiled ✓" : "Compile"}
+            {props.compiling ? "Compiling…" : props.compileStatus === "success" ? "Recompile" : "Compile"}
           </button>
 
           <Show when={props.compileStatus === "error"}>
@@ -78,11 +79,40 @@ export default function Step3_Compile(props: Props) {
               <button
                 class="btn btn-primary btn-block"
                 onClick={props.onNext}
+                disabled={props.compiling}
               >
                 Extract with Cached Format →
               </button>
             </div>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="text-base text-muted mb-2">
+            Need a different schema or the cached result was wrong?
+          </div>
+          <div class="flex gap-2">
+            <button
+              class="btn btn-secondary"
+              onClick={props.onCompile}
+              disabled={props.compiling}
+            >
+              {props.compiling ? "Compiling…" : "Recompile with current schema"}
+            </button>
+            <button
+              class="btn btn-danger"
+              onClick={() => void props.onDeleteCache()}
+              disabled={props.compiling}
+            >
+              Delete cached format
+            </button>
+          </div>
+          <Show when={props.compileStatus === "error"}>
+            <div class="alert alert-danger mt-2">
+              <span class="alert-icon">⚠</span>
+              <div class="flex-1 break-words">{props.compileError}</div>
+            </div>
+          </Show>
         </div>
       </Show>
 

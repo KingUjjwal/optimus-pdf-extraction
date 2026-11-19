@@ -70,18 +70,38 @@ function buildColumns(rows: Record<string, unknown>[]): Column[] {
   return columns;
 }
 
+/**
+ * Parse a display string as a number, tolerating currency symbols, thousands
+ * separators and accounting parentheses (`(1,234.00)` → -1234). Returns null
+ * when the string carries no numeric value, so `"N/A"` is not rendered as 0.
+ */
+function parseNumeric(v: string): number | null {
+  let s = v.trim();
+  if (s === "") return null;
+  let negative = false;
+  if (s.startsWith("(") && s.endsWith(")")) {
+    negative = true;
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/[^0-9.\-]/g, "");
+  if (s === "" || s === "-" || s === "." || s === "-.") return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return negative ? -Math.abs(n) : n;
+}
+
 function formatCell(v: unknown, numeric: boolean): string {
-  if (!numeric || typeof v !== "string" || v.trim() === "") return stringify(v);
-  const n = Number(v.replace(/[^0-9.\-]/g, ""));
-  if (Number.isNaN(n)) return v;
+  if (!numeric || typeof v !== "string") return stringify(v);
+  const n = parseNumeric(v);
+  if (n === null) return v;
   return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
 function isNegative(v: unknown): boolean {
   if (typeof v === "number") return v < 0;
   if (typeof v === "string") {
-    const n = Number(v.replace(/[^0-9.\-]/g, ""));
-    return !Number.isNaN(n) && n < 0;
+    const n = parseNumeric(v);
+    return n !== null && n < 0;
   }
   return false;
 }
@@ -100,7 +120,7 @@ function buildCsv(record: ExtractedRecord): string {
 
   const parts: string[] = [];
   if (scalar.length > 0) {
-    parts.push(scalar.map(([k]) => k).join(","));
+    parts.push(scalar.map(([k]) => csvCell(k)).join(","));
     parts.push(scalar.map(([, v]) => csvCell(v)).join(","));
   }
   for (const [key, rows] of objectArrays) {

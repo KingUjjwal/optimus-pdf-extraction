@@ -9,22 +9,35 @@ interface Props {
   addLog: (msg: string) => void;
 }
 
-interface BatchEntry {
+interface BatchEntryResult {
   path: string;
-  file: string;
   layout_id: string;
   was_cached: boolean;
   success: boolean;
-  error?: string;
+  error?: string | null;
   duration_ms: number;
-  fields?: ExtractedRecord;
+  fields?: ExtractedRecord | null;
+}
+
+/** Mirrors `BatchResultSummary` in src-tauri/src/commands/batch.rs. */
+interface BatchResultSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  cached: number;
+  new_compilations: number;
+  entries: BatchEntryResult[];
+}
+
+function fileName(path: string): string {
+  return path.split(/[/\\]/).pop() ?? path;
 }
 
 export default function BatchTab({ cacheDir, addLog }: Props) {
   const [files, setFiles] = createSignal<string[]>([]);
   const [running, setRunning] = createSignal(false);
-  const [results, setResults] = createSignal<BatchEntry[]>([]);
-  const [summary, setSummary] = createSignal<{ total: number; succeeded: number; failed: number; cached: number } | null>(null);
+  const [results, setResults] = createSignal<BatchEntryResult[]>([]);
+  const [summary, setSummary] = createSignal<BatchResultSummary | null>(null);
   const [expandedPath, setExpandedPath] = createSignal<string | null>(null);
 
   function toggleExpand(path: string) {
@@ -50,10 +63,9 @@ export default function BatchTab({ cacheDir, addLog }: Props) {
     setSummary(null);
 
     try {
-      const res = await invoke("batch_extract_command", { paths: files(), cacheDir });
-      const data = res as any;
-      setResults(data.entries || []);
-      setSummary({ total: data.total, succeeded: data.succeeded, failed: data.failed, cached: data.cached });
+      const data = await invoke<BatchResultSummary>("batch_extract_command", { paths: files(), cacheDir });
+      setResults(data.entries);
+      setSummary(data);
     } catch (e) {
       addLog(`Batch failed: ${e}`);
     } finally {
@@ -110,7 +122,7 @@ export default function BatchTab({ cacheDir, addLog }: Props) {
                     <span class={`text-xs ${r.success ? "text-success" : "text-error"}`}>
                       {r.success ? "✓" : "✗"}
                     </span>
-                    <span class="font-mono text-xs flex-1">{r.file}</span>
+                    <span class="font-mono text-xs flex-1">{fileName(r.path)}</span>
                     <span class="text-xs text-muted">{r.was_cached ? "cached" : "compiled"}</span>
                     <span class="text-xs text-muted">{r.duration_ms}ms</span>
                     <Show when={r.layout_id}>
