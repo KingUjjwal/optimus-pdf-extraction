@@ -96,8 +96,10 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - **Infer Schema** via LLM with deterministic heuristic fallback; editable schema textarea
 - **Compile** the LLM/template extraction module and **Extract** in-process with Wasmtime
 - Activity log, provider/model status, PDF type, OCR/quality warnings
-- Results pane for scalar fields, `_confidence`, and transaction/line-item rows
-- Cache directory under the OS data dir; UI-saved `config.json` and `optimus.toml` respected
+- Results pane for scalar fields, `_confidence` levels, and transaction/line-item rows
+- **Settings** screen for API key/base URL/model/token budget, saved to `{cache_dir}/config.json`
+- Cache directory under the OS data dir; `optimus.toml` and env overrides still apply
+- `optimus --self-test <pdf>` runs the full in-process pipeline headlessly
 - Legacy Tauri/SolidJS shell is retired (`src-tauri/`, `src/`) and excluded from the workspace
 
 ---

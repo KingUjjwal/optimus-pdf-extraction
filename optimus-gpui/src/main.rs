@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    input::{Textarea, TextareaState},
+    input::{Input, InputState, Textarea, TextareaState},
     label::Label,
     ActiveTheme,
 };
@@ -26,7 +26,7 @@ use optimus_core::{
     generate_ascii_grid_with_config, GridConfig, GridFormat, PdfTypeResult, TextQualityReport,
     TextSpan,
 };
-use optimus_gpui::value_text;
+use optimus_gpui::{clamp_tokens, value_text};
 use optimus_router::{calculate_layout_id, is_layout_cached};
 use optimus_runtime::{parse_extracted_with_confidence, WasmHost};
 
@@ -263,6 +263,11 @@ struct OptimusApp {
     classification: Option<PdfTypeResult>,
     quality: Option<TextQualityReport>,
     schema_input: Entity<TextareaState>,
+    api_key_input: Entity<InputState>,
+    base_url_input: Entity<InputState>,
+    model_input: Entity<InputState>,
+    max_tokens_input: Entity<InputState>,
+    settings_open: bool,
     record: Option<serde_json::Value>,
     status: String,
     provider_label: String,
@@ -275,6 +280,14 @@ struct OptimusApp {
 
 /// Loads `optimus.toml` (env overrides applied) and then the UI-saved
 /// `config.json` from the cache directory, matching the old Tauri precedence.
+fn provider_summary(config: &OptimusConfig) -> String {
+    if config.llm.provider_enabled {
+        format!("{} · {}", config.llm.model, config.llm.base_url)
+    } else {
+        "offline (heuristic + template)".into()
+    }
+}
+
 fn load_config(cache_dir: &Path) -> OptimusConfig {
     let file = dirs::config_dir()
         .map(|dir| dir.join("Optimus").join("optimus.toml"))
@@ -323,6 +336,18 @@ impl OptimusApp {
         let config = load_config(&cache_dir);
         let schema_input =
             cx.new(|cx| TextareaState::new(window, cx).default_value(DEFAULT_SCHEMA));
+        let api_key = config.llm.api_key.clone().unwrap_or_default();
+        let base_url = config.llm.base_url.clone();
+        let model = config.llm.model.clone();
+        let max_tokens = config.llm.max_tokens_per_call.to_string();
+        let api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(api_key)
+                .masked(true)
+        });
+        let base_url_input = cx.new(|cx| InputState::new(window, cx).default_value(base_url));
+        let model_input = cx.new(|cx| InputState::new(window, cx).default_value(model));
+        let max_tokens_input = cx.new(|cx| InputState::new(window, cx).default_value(max_tokens));
 
         Self {
             path: None,
@@ -334,19 +359,46 @@ impl OptimusApp {
             classification: None,
             quality: None,
             schema_input,
+            api_key_input,
+            base_url_input,
+            model_input,
+            max_tokens_input,
+            settings_open: false,
             record: None,
             status: "Ready — open a PDF to begin".into(),
-            provider_label: if config.llm.provider_enabled {
-                config.llm.model.clone()
-            } else {
-                "offline (heuristic + template)".into()
-            },
+            provider_label: provider_summary(&config),
             busy: false,
             logs: vec!["Optimus native UI (GPUI Kit) ready".into()],
             cache_dir,
             config,
             task: None,
         }
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let payload = serde_json::json!({
+            "api_key": self.api_key_input.read(cx).value().to_string(),
+            "base_url": self.base_url_input.read(cx).value().to_string(),
+            "model": self.model_input.read(cx).value().to_string(),
+            "max_tokens": clamp_tokens(&self.max_tokens_input.read(cx).value()),
+        });
+        let path = self.cache_dir.join("config.json");
+        match std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        ) {
+            Ok(()) => {
+                self.config = load_config(&self.cache_dir);
+                self.provider_label = provider_summary(&self.config);
+                self.status = "LLM settings saved".into();
+                self.log(format!("Saved {}", path.display()));
+            }
+            Err(error) => {
+                self.status = "Saving settings failed".into();
+                self.log(format!("ERROR: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     fn log(&mut self, message: impl Into<String>) {
@@ -629,6 +681,7 @@ fn result_rows(record: &serde_json::Value) -> Vec<AnyElement> {
         rows.push(div().child(value_text(record)).into_any_element());
         return rows;
     };
+    let confidence = map.get("_confidence").and_then(|v| v.as_object());
 
     for (key, value) in map {
         if key == "_confidence" {
@@ -665,13 +718,18 @@ fn result_rows(record: &serde_json::Value) -> Vec<AnyElement> {
                 continue;
             }
         }
+        let label = confidence
+            .and_then(|levels| levels.get(key))
+            .and_then(|level| level.as_str())
+            .map(|level| format!("{}  [{level}]", key))
+            .unwrap_or_else(|| key.clone());
         rows.push(
             div()
                 .flex()
                 .gap_3()
                 .py_1()
                 .border_b_1()
-                .child(div().w(px(180.)).font_bold().child(key.clone()))
+                .child(div().w(px(220.)).font_bold().child(label))
                 .child(div().flex_1().child(value_text(value)))
                 .into_any_element(),
         );
@@ -693,8 +751,106 @@ fn log_rows(logs: &[String]) -> Vec<AnyElement> {
         .collect()
 }
 
+impl OptimusApp {
+    fn render_settings(&self, cx: &mut Context<Self>) -> Div {
+        let field = |label: &str, input: &Entity<InputState>, hint: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Label::new(label.to_string()))
+                .child(Input::new(input).h(px(34.)))
+                .child(div().text_sm().child(hint.to_string()))
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .h(px(56.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Label::new("Settings"))
+                    .child(
+                        Button::new("settings-back-top")
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_6()
+                    .w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Label::new("LLM provider"))
+                    .child(field(
+                        "API key",
+                        &self.api_key_input,
+                        "Stored in {cache}/config.json. Leave blank to use OPTIMUS_LLM_API_KEY or optimus.toml.",
+                    ))
+                    .child(field(
+                        "Base URL",
+                        &self.base_url_input,
+                        "OpenAI-compatible endpoint. OpenCode Go: https://opencode.ai/inference/go/openai/v1",
+                    ))
+                    .child(field(
+                        "Model",
+                        &self.model_input,
+                        "e.g. glm-5.3-flash, deepseek-v4.1-flash, gpt-4o-mini",
+                    ))
+                    .child(field(
+                        "Max output tokens",
+                        &self.max_tokens_input,
+                        "1–16384. Reasoning models need headroom (default 16384).",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .mt_2()
+                            .child(
+                                Button::new("settings-save")
+                                    .primary()
+                                    .label("Save settings")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_settings(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-back")
+                                    .label("Back")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_sm().child(format!(
+                        "Cache: {}",
+                        self.cache_dir.display()
+                    ))),
+            )
+    }
+}
+
 impl Render for OptimusApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_open {
+            return self.render_settings(cx);
+        }
         let path = self
             .path
             .as_ref()
@@ -767,7 +923,13 @@ impl Render for OptimusApp {
                             .items_center()
                             .gap_3()
                             .child(div().text_sm().child(self.status.clone()))
-                            .child(div().text_sm().child(self.provider_label.clone())),
+                            .child(div().text_sm().child(self.provider_label.clone()))
+                            .child(Button::new("settings").label("Settings").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_open = true;
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(

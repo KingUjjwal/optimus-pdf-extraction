@@ -1,5 +1,11 @@
 //! Shared, UI-independent helpers for the Optimus GPUI app.
 
+/// Parses the settings token field, clamping to the same 1..=16384 range the
+/// backend enforces. Invalid input falls back to the default budget.
+pub fn clamp_tokens(value: &str) -> u32 {
+    value.trim().parse::<u32>().unwrap_or(16384).clamp(1, 16384)
+}
+
 /// Renders a JSON value as display text.
 pub fn value_text(value: &serde_json::Value) -> String {
     match value {
@@ -39,5 +45,13 @@ mod tests {
     fn primitive_arrays_join_values() {
         let value = serde_json::json!(["a", "b", "c"]);
         assert_eq!(value_text(&value), "a, b, c");
+    }
+
+    #[test]
+    fn tokens_are_clamped_to_backend_range() {
+        assert_eq!(clamp_tokens("4096"), 4096);
+        assert_eq!(clamp_tokens("0"), 1);
+        assert_eq!(clamp_tokens("999999"), 16384);
+        assert_eq!(clamp_tokens("nonsense"), 16384);
     }
 }
