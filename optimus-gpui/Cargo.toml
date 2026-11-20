@@ -1,0 +1,21 @@
+[package]
+name = "optimus-gpui"
+version.workspace = true
+edition.workspace = true
+description = "Optimus native desktop app built with GPUI Kit"
+
+[[bin]]
+name = "optimus"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.10.0"
+rfd = "0.18"
+dirs = "7"
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+optimus-core = { workspace = true }
+optimus-router = { workspace = true }
+optimus-agent = { workspace = true }
+optimus-runtime = { workspace = true }

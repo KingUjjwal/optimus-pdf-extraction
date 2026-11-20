@@ -28,36 +28,25 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --exclude optimus-app --all-targets -- -D warnings
+        # The native GPUI app is checked on Windows in the `gpui` job; GPUI's
+        # platform deps are not installed on this Linux runner.
+        run: cargo clippy --workspace --exclude optimus-gpui --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace --exclude optimus-app
+        run: cargo test --workspace --exclude optimus-gpui
 
-  frontend:
-    name: Frontend (tsc)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - name: Install
-        run: bun install --frozen-lockfile
-      - name: Typecheck
-        run: bunx tsc --noEmit
-
-  tauri:
-    name: Tauri backend (check)
-    runs-on: ubuntu-latest
+  gpui:
+    name: Native GPUI app (check)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install Tauri system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf \
-            libssl-dev pkg-config
       - name: Check
-        run: cargo check -p optimus-app
+        run: cargo check -p optimus-gpui --all-targets
+      - name: Test
+        run: cargo test -p optimus-gpui
 
   audit:
     name: Security audit

@@ -1,0 +1,922 @@
+//! Optimus native desktop application, built directly on GPUI Kit.
+//!
+//! This replaces the former Tauri/Solid shell: it calls the same core, agent
+//! and runtime crates in-process, with no IPC bridge.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants},
+    input::{Textarea, TextareaState},
+    label::Label,
+    ActiveTheme,
+};
+use gpui_kit::*;
+
+use optimus_agent::compiler::compile_extraction_logic_with_flat_graph;
+use optimus_agent::{
+    create_provider, discover_schema_from_spans, discover_schema_llm, serialize_flat_graph,
+    CostTracker, OptimusConfig,
+};
+use optimus_core::{
+    build_spatial_graph, detect_pdf_type, extract_spans_with_quality, generate_ascii_grid,
+    generate_ascii_grid_with_config, GridConfig, GridFormat, PdfTypeResult, TextQualityReport,
+    TextSpan,
+};
+use optimus_gpui::value_text;
+use optimus_router::{calculate_layout_id, is_layout_cached};
+use optimus_runtime::{parse_extracted_with_confidence, WasmHost};
+
+const DEFAULT_SCHEMA: &str = r#"{"invoice_number":"string","date":"string","total":"string"}"#;
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime")
+    })
+    .block_on(future)
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline (pure, Send functions run on GPUI's background executor)
+// ---------------------------------------------------------------------------
+
+struct IngestOutcome {
+    path: PathBuf,
+    spans: Vec<TextSpan>,
+    grid: String,
+    flat_graph: String,
+    layout_id: String,
+    is_cached: bool,
+    classification: PdfTypeResult,
+    quality: TextQualityReport,
+}
+
+fn ingest(
+    path: PathBuf,
+    cache_dir: &Path,
+    config: &OptimusConfig,
+) -> Result<IngestOutcome, String> {
+    let (mut spans, quality) =
+        extract_spans_with_quality(&path).map_err(|e| format!("extract spans: {e}"))?;
+    let classification = detect_pdf_type(&path).unwrap_or_default();
+    if spans.len() > config.core.max_spans {
+        spans.truncate(config.core.max_spans);
+    }
+
+    let graph = build_spatial_graph(&spans);
+    let flat_graph = serialize_flat_graph(&graph);
+    let core_spans: Vec<TextSpan> = graph.nodes.iter().map(|n| n.span.clone()).collect();
+    let layout_id = calculate_layout_id(&core_spans);
+    let grid = generate_ascii_grid_with_config(
+        &core_spans,
+        GridConfig {
+            x_bucket: config.core.grid_x_bucket,
+            y_bucket: config.core.grid_y_bucket,
+            include_font_size: config.core.include_font_size,
+        },
+        GridFormat::Ascii,
+    );
+    let is_cached = is_layout_cached(&layout_id, cache_dir)
+        && optimus_agent::manifest_cache_current(&layout_id, cache_dir);
+
+    Ok(IngestOutcome {
+        path,
+        spans,
+        grid,
+        flat_graph,
+        layout_id,
+        is_cached,
+        classification,
+        quality,
+    })
+}
+
+struct SchemaOutcome {
+    schema: String,
+    provider: String,
+    fallback: bool,
+    cost_cents: u32,
+    note: Option<String>,
+}
+
+fn infer_schema(
+    spans: &[TextSpan],
+    grid: &str,
+    config: &OptimusConfig,
+) -> Result<SchemaOutcome, String> {
+    if spans.is_empty() {
+        return Err("No spans loaded: open a PDF first".into());
+    }
+    if let Some(provider) = create_provider(&config.llm) {
+        let grid = if grid.is_empty() {
+            generate_ascii_grid(spans)
+        } else {
+            grid.to_string()
+        };
+        match block_on(discover_schema_llm(
+            &grid,
+            Some(provider.as_ref()),
+            None,
+            None,
+            None,
+        )) {
+            Ok((schema, usage)) => {
+                return Ok(SchemaOutcome {
+                    schema,
+                    provider: provider.model_name().to_string(),
+                    fallback: false,
+                    cost_cents: usage.estimated_cost_cents,
+                    note: None,
+                });
+            }
+            Err(e) => {
+                let schema = discover_schema_from_spans(spans);
+                return Ok(SchemaOutcome {
+                    schema,
+                    provider: "heuristic".into(),
+                    fallback: true,
+                    cost_cents: 0,
+                    note: Some(format!("LLM schema discovery failed: {e}")),
+                });
+            }
+        }
+    }
+
+    Ok(SchemaOutcome {
+        schema: discover_schema_from_spans(spans),
+        provider: "heuristic".into(),
+        fallback: true,
+        cost_cents: 0,
+        note: None,
+    })
+}
+
+struct CompileOutcome {
+    size_bytes: usize,
+    compile_attempts: u32,
+    extraction_attempts: u32,
+    llm_fix_attempts: u32,
+    cost_cents: u32,
+}
+
+fn compile(
+    spans: &[TextSpan],
+    flat_graph: &str,
+    layout_id: &str,
+    schema: &str,
+    cache_dir: &Path,
+    config: &OptimusConfig,
+) -> Result<CompileOutcome, String> {
+    let graph = build_spatial_graph(spans);
+    let provider = create_provider(&config.llm);
+    let mut tracker = CostTracker::default();
+    let wasm = block_on(compile_extraction_logic_with_flat_graph(
+        layout_id,
+        &graph,
+        Some(flat_graph),
+        schema,
+        cache_dir,
+        &config.compilation,
+        provider.as_deref(),
+        &mut tracker,
+        None,
+        None,
+    ))
+    .map_err(|e| format!("compile: {e}"))?;
+
+    let manifest = std::fs::read_to_string(cache_dir.join(layout_id).join("manifest.json"))
+        .ok()
+        .and_then(|json| serde_json::from_str::<optimus_agent::LayoutManifest>(&json).ok());
+    let cost_cents = tracker
+        .per_layout
+        .get(layout_id)
+        .map(|u| u.estimated_cost_cents)
+        .unwrap_or(0);
+
+    Ok(CompileOutcome {
+        size_bytes: wasm.len(),
+        compile_attempts: manifest.as_ref().map(|m| m.compile_attempts).unwrap_or(1),
+        extraction_attempts: manifest
+            .as_ref()
+            .map(|m| m.extraction_attempts)
+            .unwrap_or(1),
+        llm_fix_attempts: manifest.as_ref().map(|m| m.llm_fix_count).unwrap_or(0),
+        cost_cents,
+    })
+}
+
+fn extract(layout_id: &str, cache_dir: &Path) -> Result<serde_json::Value, String> {
+    let manifest_path = cache_dir.join(layout_id).join("manifest.json");
+    let manifest: optimus_agent::LayoutManifest = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?,
+    )
+    .map_err(|e| format!("parse manifest: {e}"))?;
+    if manifest.cache_version != optimus_agent::CACHE_VERSION {
+        return Err(format!(
+            "cached layout is stale (v{} != v{}) — recompile",
+            manifest.cache_version,
+            optimus_agent::CACHE_VERSION
+        ));
+    }
+    let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
+    let wasm =
+        std::fs::read(&wasm_path).map_err(|e| format!("read {}: {e}", wasm_path.display()))?;
+    let host = WasmHost::new();
+    let output = host
+        .execute_extraction(layout_id, &wasm, &manifest.flat_graph)
+        .map_err(|e| format!("execute: {e}"))?;
+    let (record, confidence) =
+        parse_extracted_with_confidence(&output).map_err(|e| format!("parse output: {e}"))?;
+
+    let mut obj = serde_json::Map::new();
+    for (key, value) in record.fields {
+        obj.insert(key, value);
+    }
+    if !confidence.is_empty() {
+        obj.insert(
+            "_confidence".into(),
+            serde_json::to_value(confidence).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    Ok(serde_json::Value::Object(obj))
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+struct OptimusApp {
+    path: Option<PathBuf>,
+    spans: Vec<TextSpan>,
+    grid: String,
+    flat_graph: String,
+    layout_id: String,
+    is_cached: bool,
+    classification: Option<PdfTypeResult>,
+    quality: Option<TextQualityReport>,
+    schema_input: Entity<TextareaState>,
+    record: Option<serde_json::Value>,
+    status: String,
+    provider_label: String,
+    busy: bool,
+    logs: Vec<String>,
+    cache_dir: PathBuf,
+    config: OptimusConfig,
+    task: Option<Task<()>>,
+}
+
+/// Loads `optimus.toml` (env overrides applied) and then the UI-saved
+/// `config.json` from the cache directory, matching the old Tauri precedence.
+fn load_config(cache_dir: &Path) -> OptimusConfig {
+    let file = dirs::config_dir()
+        .map(|dir| dir.join("Optimus").join("optimus.toml"))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("optimus.toml"));
+    let mut config = OptimusConfig::from_file(&file);
+    let saved = cache_dir.join("config.json");
+    if let Ok(json) = std::fs::read_to_string(&saved) {
+        if let Ok(saved) = serde_json::from_str::<serde_json::Value>(&json) {
+            if let Some(key) = saved
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                config.llm.api_key = Some(key.into());
+                config.llm.provider_enabled = true;
+            }
+            if let Some(base_url) = saved
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                config.llm.base_url = base_url.into();
+            }
+            if let Some(model) = saved
+                .get("model")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                config.llm.model = model.into();
+            }
+            if let Some(tokens) = saved.get("max_tokens").and_then(|v| v.as_u64()) {
+                config.llm.max_tokens_per_call = (tokens as u32).clamp(1, 16384);
+            }
+        }
+    }
+    config
+}
+
+impl OptimusApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cache_dir = dirs::data_dir()
+            .map(|dir| dir.join("Optimus").join("cache"))
+            .unwrap_or_else(|| PathBuf::from("optimus_cache"));
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let config = load_config(&cache_dir);
+        let schema_input =
+            cx.new(|cx| TextareaState::new(window, cx).default_value(DEFAULT_SCHEMA));
+
+        Self {
+            path: None,
+            spans: Vec::new(),
+            grid: String::new(),
+            flat_graph: String::new(),
+            layout_id: String::new(),
+            is_cached: false,
+            classification: None,
+            quality: None,
+            schema_input,
+            record: None,
+            status: "Ready — open a PDF to begin".into(),
+            provider_label: if config.llm.provider_enabled {
+                config.llm.model.clone()
+            } else {
+                "offline (heuristic + template)".into()
+            },
+            busy: false,
+            logs: vec!["Optimus native UI (GPUI Kit) ready".into()],
+            cache_dir,
+            config,
+            task: None,
+        }
+    }
+
+    fn log(&mut self, message: impl Into<String>) {
+        self.logs.push(message.into());
+        if self.logs.len() > 500 {
+            self.logs.drain(0..self.logs.len() - 500);
+        }
+    }
+
+    fn schema_text(&self, cx: &Context<Self>) -> String {
+        self.schema_input.read(cx).value().to_string()
+    }
+
+    fn open_pdf(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = "Choose a PDF…".into();
+        self.log("Opening file picker");
+        cx.notify();
+
+        let cache_dir = self.cache_dir.clone();
+        let config = self.config.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("PDF", &["pdf"])
+                        .pick_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                let _ = this.update(cx, |app, cx| {
+                    app.busy = false;
+                    app.status = "Ready — open a PDF to begin".into();
+                    app.log("File picker cancelled");
+                    cx.notify();
+                });
+                return;
+            };
+
+            let result = cx
+                .background_spawn(async move { ingest(path, &cache_dir, &config) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                match result {
+                    Ok(outcome) => {
+                        app.status = format!(
+                            "Loaded {} spans · layout {}",
+                            outcome.spans.len(),
+                            &outcome.layout_id[..16.min(outcome.layout_id.len())]
+                        );
+                        app.log(format!("Ingested {}", outcome.path.display()));
+                        if outcome.quality.has_encoding_issues {
+                            app.log(format!(
+                                "Warning: garbled text on pages {:?}",
+                                outcome.quality.pages_needing_ocr
+                            ));
+                        }
+                        if outcome.classification.ocr_recommended {
+                            app.log(format!(
+                                "OCR recommended ({:?}) for pages {:?}",
+                                outcome.classification.pdf_type,
+                                outcome.classification.pages_needing_ocr
+                            ));
+                        }
+                        app.path = Some(outcome.path);
+                        app.spans = outcome.spans;
+                        app.grid = outcome.grid;
+                        app.flat_graph = outcome.flat_graph;
+                        app.layout_id = outcome.layout_id;
+                        app.is_cached = outcome.is_cached;
+                        app.classification = Some(outcome.classification);
+                        app.quality = Some(outcome.quality);
+                        app.record = None;
+                    }
+                    Err(error) => {
+                        app.status = "Ingest failed".into();
+                        app.log(format!("ERROR: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn infer_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.spans.is_empty() {
+            if self.spans.is_empty() {
+                self.log("No spans loaded: open a PDF first");
+                cx.notify();
+            }
+            return;
+        }
+        self.busy = true;
+        self.status = "Inferring schema…".into();
+        self.log("Running schema inference");
+        cx.notify();
+
+        let spans = self.spans.clone();
+        let grid = self.grid.clone();
+        let config = self.config.clone();
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { infer_schema(&spans, &grid, &config) })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(outcome) => {
+                        app.status = format!(
+                            "Schema inferred via {} ({})",
+                            outcome.provider,
+                            if outcome.fallback { "fallback" } else { "LLM" }
+                        );
+                        app.provider_label = outcome.provider;
+                        app.schema_input.update(cx, |state, cx| {
+                            state.set_value(outcome.schema.clone(), window, cx);
+                        });
+                        if let Some(note) = outcome.note {
+                            app.log(note);
+                        }
+                        app.log(format!(
+                            "Schema: {} ({} cents)",
+                            outcome.schema, outcome.cost_cents
+                        ));
+                    }
+                    Err(error) => {
+                        app.status = "Schema inference failed".into();
+                        app.log(format!("ERROR: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn compile(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.spans.is_empty() || self.layout_id.is_empty() {
+            if self.spans.is_empty() {
+                self.log("No spans loaded: open a PDF first");
+                cx.notify();
+            }
+            return;
+        }
+        let schema = self.schema_text(cx);
+        self.busy = true;
+        self.status = "Compiling extraction module…".into();
+        self.log(format!(
+            "Compiling layout {}",
+            &self.layout_id[..16.min(self.layout_id.len())]
+        ));
+        cx.notify();
+
+        let spans = self.spans.clone();
+        let flat_graph = self.flat_graph.clone();
+        let layout_id = self.layout_id.clone();
+        let cache_dir = self.cache_dir.clone();
+        let config = self.config.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    compile(
+                        &spans,
+                        &flat_graph,
+                        &layout_id,
+                        &schema,
+                        &cache_dir,
+                        &config,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                match result {
+                    Ok(outcome) => {
+                        app.is_cached = true;
+                        app.status = format!(
+                            "Compiled {} bytes ({} attempts)",
+                            outcome.size_bytes, outcome.compile_attempts
+                        );
+                        app.log(format!(
+                            "Compiled {} bytes · compile {} · validate {} · fixes {} · {} cents",
+                            outcome.size_bytes,
+                            outcome.compile_attempts,
+                            outcome.extraction_attempts,
+                            outcome.llm_fix_attempts,
+                            outcome.cost_cents
+                        ));
+                    }
+                    Err(error) => {
+                        app.status = "Compile failed".into();
+                        app.log(format!("ERROR: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn extract(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.layout_id.is_empty() {
+            self.log("Compile a module first");
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.status = "Extracting…".into();
+        self.log("Running cached extraction module");
+        cx.notify();
+
+        let layout_id = self.layout_id.clone();
+        let cache_dir = self.cache_dir.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { extract(&layout_id, &cache_dir) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                match result {
+                    Ok(record) => {
+                        let fields = record
+                            .as_object()
+                            .map(|o| o.keys().filter(|k| *k != "_confidence").count())
+                            .unwrap_or(0);
+                        app.status = format!("Extracted {fields} fields");
+                        app.log(format!(
+                            "Extraction complete: {}",
+                            serde_json::to_string(&record).unwrap_or_default()
+                        ));
+                        app.record = Some(record);
+                    }
+                    Err(error) => {
+                        app.status = "Extraction failed".into();
+                        app.log(format!("ERROR: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        // Best-effort: the sled/cache handles are per-operation, so replacing
+        // the directory is safe between actions.
+        let result = std::fs::remove_dir_all(&self.cache_dir).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+        match result.and_then(|_| std::fs::create_dir_all(&self.cache_dir)) {
+            Ok(()) => {
+                self.is_cached = false;
+                self.status = "Cache cleared".into();
+                self.log(format!("Cleared {}", self.cache_dir.display()));
+            }
+            Err(error) => {
+                self.status = "Clear cache failed".into();
+                self.log(format!("ERROR: {error}"));
+            }
+        }
+        cx.notify();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering helpers
+// ---------------------------------------------------------------------------
+
+fn result_rows(record: &serde_json::Value) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let Some(map) = record.as_object() else {
+        rows.push(div().child(value_text(record)).into_any_element());
+        return rows;
+    };
+
+    for (key, value) in map {
+        if key == "_confidence" {
+            continue;
+        }
+        if let serde_json::Value::Array(items) = value {
+            if items.iter().all(|item| item.is_object()) {
+                rows.push(
+                    div()
+                        .mt_3()
+                        .font_bold()
+                        .child(format!("{} ({} rows)", key, items.len()))
+                        .into_any_element(),
+                );
+                for (i, item) in items.iter().take(100).enumerate() {
+                    let text = item
+                        .as_object()
+                        .map(|obj| {
+                            obj.iter()
+                                .map(|(k, v)| format!("{k}: {}", value_text(v)))
+                                .collect::<Vec<_>>()
+                                .join("   |   ")
+                        })
+                        .unwrap_or_else(|| value_text(item));
+                    rows.push(
+                        div()
+                            .pl_3()
+                            .py_1()
+                            .border_b_1()
+                            .child(format!("{:>3}. {text}", i + 1))
+                            .into_any_element(),
+                    );
+                }
+                continue;
+            }
+        }
+        rows.push(
+            div()
+                .flex()
+                .gap_3()
+                .py_1()
+                .border_b_1()
+                .child(div().w(px(180.)).font_bold().child(key.clone()))
+                .child(div().flex_1().child(value_text(value)))
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
+fn log_rows(logs: &[String]) -> Vec<AnyElement> {
+    logs.iter()
+        .rev()
+        .take(120)
+        .map(|line| {
+            div()
+                .py_1()
+                .text_sm()
+                .child(line.clone())
+                .into_any_element()
+        })
+        .collect()
+}
+
+impl Render for OptimusApp {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let path = self
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "No document".into());
+        let layout = if self.layout_id.is_empty() {
+            "—".to_string()
+        } else {
+            self.layout_id[..16.min(self.layout_id.len())].to_string()
+        };
+        let pdf_type = self
+            .classification
+            .as_ref()
+            .map(|c| c.pdf_type.as_str().to_string())
+            .unwrap_or_else(|| "—".into());
+        let quality = self
+            .quality
+            .as_ref()
+            .map(|q| {
+                if q.has_encoding_issues {
+                    format!("OCR pages: {:?}", q.pages_needing_ocr)
+                } else {
+                    "clean".into()
+                }
+            })
+            .unwrap_or_else(|| "—".into());
+        let cache = if self.is_cached { "cached" } else { "new" };
+        let record_rows =
+            self.record.as_ref().map(result_rows).unwrap_or_else(|| {
+                vec![div().child("Run Extract to see results").into_any_element()]
+            });
+        let logs = log_rows(&self.logs);
+
+        let info_row = |label: &str, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_2()
+                .py_1()
+                .child(Label::new(label.to_string()))
+                .child(div().text_sm().child(value))
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .h(px(56.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(Label::new("Optimus"))
+                            .child(div().text_sm().child("Native extraction workspace")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_sm().child(self.status.clone()))
+                            .child(div().text_sm().child(self.provider_label.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(430.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("open").primary().label("Open PDF").on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_pdf(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(Button::new("infer").label("Infer Schema").on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.infer_schema(window, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        Button::new("compile").label("Compile").on_click(
+                                            cx.listener(|this, _, _, cx| this.compile(cx)),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("extract").label("Extract").on_click(
+                                            cx.listener(|this, _, _, cx| this.extract(cx)),
+                                        ),
+                                    )
+                                    .child(Button::new("clear").label("Clear Cache").on_click(
+                                        cx.listener(|this, _, _, cx| this.clear_cache(cx)),
+                                    )),
+                            )
+                            .child(info_row("Document", path))
+                            .child(info_row("Layout", layout))
+                            .child(info_row("Spans", self.spans.len().to_string()))
+                            .child(info_row("PDF type", pdf_type))
+                            .child(info_row("Quality", quality))
+                            .child(info_row("Format", cache.into()))
+                            .child(div().mt_2().font_bold().child("Extraction schema"))
+                            .child(Textarea::new(&self.schema_input).h(px(190.)))
+                            .child(div().mt_2().font_bold().child("Activity"))
+                            .child(
+                                div()
+                                    .id("activity")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .children(logs),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_4()
+                            .child(div().font_bold().child("Extraction results"))
+                            .child(
+                                div()
+                                    .id("results")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .children(record_rows),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// Headless pipeline check: `optimus --self-test <pdf>`.
+fn self_test(path: &Path) -> Result<(), String> {
+    let cache_dir =
+        std::env::temp_dir().join(format!("optimus-gpui-selftest-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let config = load_config(&cache_dir);
+
+    let ingested = ingest(path.to_path_buf(), &cache_dir, &config)?;
+    eprintln!(
+        "ingest: {} spans, layout {}, pdf_type {:?}, cached={}",
+        ingested.spans.len(),
+        &ingested.layout_id[..16.min(ingested.layout_id.len())],
+        ingested.classification.pdf_type,
+        ingested.is_cached
+    );
+
+    let schema = infer_schema(&ingested.spans, &ingested.grid, &config)?;
+    eprintln!("schema ({}): {}", schema.provider, schema.schema);
+
+    let compiled = compile(
+        &ingested.spans,
+        &ingested.flat_graph,
+        &ingested.layout_id,
+        &schema.schema,
+        &cache_dir,
+        &config,
+    )?;
+    eprintln!(
+        "compile: {} bytes, {} attempts, {} cents",
+        compiled.size_bytes, compiled.compile_attempts, compiled.cost_cents
+    );
+
+    let record = extract(&ingested.layout_id, &cache_dir)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).unwrap_or_default()
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--self-test") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: optimus --self-test <file.pdf>");
+            std::process::exit(2);
+        };
+        match self_test(Path::new(path)) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("self-test failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
+        open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| OptimusApp::new(window, cx))
+        })
+        .expect("failed to open Optimus window");
+    });
+}

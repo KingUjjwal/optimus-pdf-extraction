@@ -1,7 +1,7 @@
 # Optimus — Agent Guide
 
 ## Workspace
-Multi-crate Rust workspace + Tauri v2 desktop + SolidJS frontend.
+Multi-crate Rust workspace + native GPUI Kit desktop app. The retired Tauri v2 + SolidJS shell remains in `src-tauri/` and `src/` for reference, but it is **excluded from the workspace** and no longer built or shipped.
 
 | Crate | Purpose |
 |-------|---------|
@@ -11,24 +11,25 @@ Multi-crate Rust workspace + Tauri v2 desktop + SolidJS frontend.
 | `optimus-guest` | `no_std` WASM guest stdlib: `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` (15+ fns) |
 | `optimus-runtime` | Wasmtime host (Cranelift), Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-cli` | CLI (clap, 8 subcommands) |
-| `src-tauri` | Tauri v2 backend — 15 registered commands, 18 pipeline event types |
-| `src/` | SolidJS + Vite — 9 tabs, 16 components, `App.tsx` state machine |
+| `optimus-gpui` | Native desktop app (`gpui-kit 0.10`), binary `optimus`; calls core/agent/runtime in-process (no IPC). Open → Infer → Compile → Extract, schema textarea, activity log, results pane, native `rfd` file picker |
+| `src-tauri/` + `src/` | **Retired** Tauri/SolidJS shell — reference only, excluded from the workspace (`make dev-tauri` for legacy) |
 
 ## Key Commands
 ```sh
-make dev-ui              # Tauri dev server (Rust + frontend HMR via bun run tauri dev)
-make lint                # fmt-check + clippy + tsc
+make dev-ui              # cargo run -p optimus-gpui (native desktop app)
+make dev-tauri           # legacy: retired Tauri dev server
+make lint                # fmt-check + clippy (+ legacy tsc)
 make test                # cargo test --workspace (needs PDF fixtures in optimus-core/tests/fixtures/)
 make test-unit           # cargo test --workspace --lib
 make test-integration    # cargo test --workspace --test '*'
 make release             # lint → test → build --release
-make bundle              # release → Tauri installer (.msi/.dmg/.deb)
+make bundle              # release binary (installer packaging TBD)
 make cli-extract PDF=a.pdf  # cargo run --bin optimus-cli -- extract ...
 make cli-grid PDF=a.pdf     # ASCII grid dump for debugging
 make bench               # criterion benchmarks (3 crates)
 make clean-all           # nuclear: rm target/ cache/ dist/ node_modules/.vite graphify-out/
 ```
-Phase 7 wizard commands in `commands.ts`: `ingestDocument`, `inferSchemaLLM`, `compileModuleLLM`, `extractCached`.
+The GPUI app (`optimus-gpui/src/main.rs`) replaces the old wizard command surface; it reads `optimus.toml`, env overrides, and `{cache_dir}/config.json`.
 
 ## Convention Gotchas
 
@@ -42,19 +43,19 @@ Phase 7 wizard commands in `commands.ts`: `ingestDocument`, `inferSchemaLLM`, `c
 - **Spatial neighbours**: the R-Tree corridor probes use `locate_in_envelope_intersecting` plus a direction band (vertical overlap for left/right, horizontal for top/bottom) — containment-only queries missed values wider than their labels.
 - **Font stats**: `calculate_font_stats`/`compute_heading_tiers`/`font_size_rarity` drive the `--font-stats--` grid footer (enabled via `GridConfig.include_font_size`) and the font-aware prose filter in `infer_schema`.
 - **LLM prompts**: `discover_schema_llm` compacts the grid (`compact_grid`) before prompting; codegen receives deterministic **layout priors** (`key_value_pairs` + `transaction_columns`) built in `compiler.rs::build_layout_priors`.
-- **`infer_schema` is the LLM fallback** — when LLM fails/times out, use `discover_schema_from_spans(&spans)`, which runs `infer_schema_with_features` (heuristic right-neighbor type detection augmented by `detect_key_value_pairs` in `table_kv.rs`) **and** appends a `transactions` **array** field when `detect_transactions_columns` (`schema.rs`) finds table columns. The Tauri commands, CLI and runtime all use this so repeated tables extract as arrays, not a single object.
+- **`infer_schema` is the LLM fallback** — when LLM fails/times out, use `discover_schema_from_spans(&spans)`, which runs `infer_schema_with_features` (heuristic right-neighbor type detection augmented by `detect_key_value_pairs` in `table_kv.rs`) **and** appends a `transactions` **array** field when `detect_transactions_columns` (`schema.rs`) finds table columns. The native GPUI app, CLI and runtime all use this so repeated tables extract as arrays, not a single object.
 - **Schema-discovery prompt supports arrays** — `SCHEMA_DISCOVERY_SYSTEM` documents the `{"field": {"type":"array","columns":{"Header":"key"}}}` form; `discover_schema_llm` accepts a `custom_prompt` (authoritative, prepended to the user message) and `normalize_schema_arrays` converts loose LLM shapes (`{"field":["Date"]}`, `{"field":"array"}`) to that canonical form.
-- **Wizard cache/retry** — `Wizard.tsx` threads the custom prompt into `inferSchemaLLM`; a `cacheOverride` signal lets the Compile step ignore the ingest `is_cached` snapshot after a recompile, and Step 3 offers "Recompile with current schema" + "Delete cached format" (`deleteCacheEntry`).
-- **`flat_graph` stored in `LayoutManifest`** — `extract_cached_command` reads it from `manifest.json`, not from schema.
+- **GPUI app state** — `optimus-gpui/src/main.rs` keeps ingest/schema/compile/extract in one `OptimusApp` entity. Blocking pipeline work runs via `cx.background_spawn`; a static Tokio runtime drives the async LLM compiler. Store the `Task` handle on the view so closing the window cancels work.
+- **`flat_graph` stored in `LayoutManifest`** — the GPUI extract step reads it from `manifest.json`, not from schema.
 - **Cache artifacts**: `{cache_dir}/{layout_id}/manifest.json` + `source.rs`; WASM at `{cache_dir}/{layout_id}.wasm`. `CACHE_VERSION=5` in `LayoutManifest` (bumped when the embedded guest stdlib changes).
 - **WASM compilation**: `cargo build --target wasm32-unknown-unknown --release` in a temp crate. Requires `rustup target add wasm32-unknown-unknown`. Determinism pinned per-temp-crate via `[profile.release] codegen-units = 1` in the generated `Cargo.toml`.
 - **LLM config precedence**: env vars `OPTIMUS_LLM_*` override `optimus.toml`; UI-saved config in `cache_dir/config.json` overrides both. `max_tokens_per_call` defaults to 16384 — reasoning models otherwise return empty `content` after spending a smaller budget on hidden reasoning (the client now rejects empty completions and reports `finish_reason`).
 - **OpenCode Go**: base URL `https://opencode.ai/inference/go/openai/v1` requires a stable `x-opencode-session` header. The provider auto-derives one for `opencode.ai` URLs; `OPTIMUS_LLM_SESSION_ID` overrides it. Free/pay-as-you-go Zen endpoints reject Go keys.
 - **Live LLM test**: `cargo test -p optimus-runtime --test llm_live -- --ignored --nocapture` exercises schema discovery, codegen, the fix loop and extraction against a real provider (env key; ignored by default).
-- **Frontend**: `bun install` (not npm). Events payloads are JSON-serialized strings — `JSON.parse(e.payload)`. `@tauri-apps/api` v2.
+- **Native UI**: `gpui-kit 0.10` (`use gpui_kit::*` + `gpui_kit::component::*`). Custom `Div` styling helpers such as `font_bold` come from `gpui_kit::base::StyledExt`; import it explicitly. Use `onSettled`/`cx.spawn`/`background_spawn`, not web APIs. The retired SolidJS frontend still needs `bun install`, but is not part of the workspace build.
 - **`.cargo/config.toml`**: uses cargo defaults for dev/test profiles (fast incremental builds); WASM determinism is handled at the JIT call site (see WASM compilation).
 - **`compile_extraction_logic` is async**; `compile_extraction_logic_sync` wraps it via `OnceLock<tokio::runtime::Runtime>`.
 - **`WasmHost` shared via `Arc`** across Rayon threads. Module cache is `Arc<RwLock<HashMap<String, Module>>>`.
-- **Tauri commands**: `async fn` → `tokio::task::spawn_blocking` for CPU work. Capabilities in `src-tauri/capabilities/default.json`. Commands that join `layout_id`/`cache_dir` into paths validate them first (`commands/validation.rs`) — keep this for any new path-taking command.
-- **`compileModuleLLM` arg order**: `(layoutId, spansJson, schema, cacheDir, flatGraph?)` — swapping `layoutId`/`schema` is a known footgun. `flatGraph` is the already-serialized graph from ingest (avoids re-serializing).
+- **Retired Tauri commands**: live in `src-tauri/src/commands/` (not built). If revived, keep `spawn_blocking` for CPU work and path validation (`commands/validation.rs`). They are not part of CI.
+- **GPUI/CI**: `optimus-gpui` is checked on Windows in the `gpui` CI job; the Linux Rust job excludes it because GPUI needs platform graphics libraries. `cargo test --workspace` locally includes its two rendering-helper tests.
 - **Test fixtures**: Live PDFs in `optimus-core/tests/fixtures/` (`invoice.pdf`, `report.pdf`, `form.pdf`). Integration tests reference them at runtime.

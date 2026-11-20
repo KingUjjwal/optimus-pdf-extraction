@@ -110,14 +110,11 @@ install-all: install-rust install-frontend ## Full setup from scratch
 build: ## Build entire workspace (debug)
 	$(CARGO) build --workspace
 
-# Build every crate except the Tauri app, then build the app with the
-# `custom-protocol` feature so tauri sets dev=false and serves the embedded
-# ../dist assets. Without it the release .exe points at devUrl
-# (http://localhost:5173) and shows ERR_CONNECTION_REFUSED. See src-tauri/Cargo.toml.
-build-release: build-frontend ## Build entire workspace (release, optimized; app embeds fresh frontend)
-	$(CARGO) build --workspace --exclude optimus-app --release
-	$(CARGO) build -p optimus-app --release --features custom-protocol
-	@echo "$(GRN)*$(RST) Release binaries ready (frontend embedded in optimus-app.exe)"
+# The native GPUI desktop app is the shipped UI. The retired Tauri shell lives
+# in src-tauri/ (excluded from the workspace) and is not built here.
+build-release: ## Build entire workspace (release, optimized; native GPUI app)
+	$(CARGO) build --workspace --release
+	@echo "$(GRN)*$(RST) Release binaries ready (native app: target/release/optimus.exe)"
 
 build-frontend: ## Build frontend bundle only
 	$(BUN) run build
@@ -182,12 +179,15 @@ test-all: lint test ## Full CI gate: lint + all tests
 # -------------------------------------------------------------------
 # DEVELOPMENT SERVERS
 # -------------------------------------------------------------------
-dev: dev-ui ## Start Tauri dev server (full app)
+dev: dev-ui ## Start the native GPUI desktop app
 
-dev-ui: ## Start Tauri dev server (Rust + frontend HMR)
+dev-ui: ## Run the native GPUI desktop app (cargo run)
+	$(CARGO) run -p optimus-gpui
+
+dev-tauri: ## Legacy: start the retired Tauri dev server
 	$(BUN) run tauri dev
 
-dev-frontend: ## Start Vite dev server only (no Rust backend)
+dev-frontend: ## Legacy: start the retired Vite frontend only
 	$(BUN) run dev
 
 design: ## Serve the GUI design sandbox with live reload (design/)
@@ -201,8 +201,8 @@ run: run-cli ## Default: run CLI help
 run-cli: ## Run CLI with --help
 	$(CARGO) run --bin optimus-cli -- --help
 
-run-ui: ## Run Tauri desktop app
-	$(BUN) run tauri dev
+run-ui: ## Run the native GPUI desktop app
+	$(CARGO) run -p optimus-gpui
 
 # -- CLI subcommands -------------------------------------------------
 cli-extract: ## Extract single PDF. Usage: make cli-extract PDF=path/to/file.pdf
@@ -315,8 +315,8 @@ size: ## Show binary sizes
 	@echo "=== Binary Sizes ==="
 	@echo "CLI:"
 	@ls -lh target/release/optimus-cli.exe 2>/dev/null || Get-ChildItem target/release/optimus-cli.exe 2>nul | Select-Object Length || echo "(not built)"
-	@echo "Tauri app:"
-	@du -sh src-tauri/target/release/ 2>/dev/null || echo "(not built)"
+	@echo "Native GPUI app:"
+	@ls -lh target/release/optimus.exe 2>/dev/null || echo "(not built)"
 
 stats: ## Project statistics
 	@echo "=== Optimus Stats ==="
@@ -354,6 +354,5 @@ dist: build-frontend ## Build production frontend bundle
 release: lint test build-release ## Full release gate: lint -> test -> build release
 	@echo "$(GRN)*$(RST) Release build ready"
 
-bundle: release ## Build Tauri installer bundle
-	$(BUN) run tauri build
-	@echo "$(GRN)*$(RST) Installer bundle in target/release/bundle/"
+bundle: release ## Build the native release binary (installer TBD)
+	@echo "$(GRN)*$(RST) Native binary: target/release/optimus.exe"

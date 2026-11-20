@@ -4,7 +4,7 @@
 
 Optimus combines **R-Tree spatial indexing**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, and **agentic JIT guest code compilation (Rust → WASM)** for fast, sandboxed, accurate document extraction.
 
-Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 tests, 8 Rust crates, 60+ Make targets.
+Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~186 tests, 8 Rust crates, 60+ Make targets.
 
 > **Toolchain:** Rust ≥ 1.96 (wasmtime 49 MSRV), `wasm32-unknown-unknown` target. See `rust-toolchain.toml`.
 
@@ -24,11 +24,11 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 te
 │         Grid         Cache DB     LLM Loop      (wasmtime)             │
 │                                                                       │
 │  ┌─────────────┐                                               │
-│  │ Frontend:   │  Tauri v2 + SolidJS + TypeScript               │
-│  │  - Upload   │  15 commands, 18 event types, tab-based UI      │
-│  │  - Schema   │  Spatial graph canvas, arrow table, logs       │
-│  │  - Cache    │  Copy JSON/CSV export                          │
-│  │  - Output   │                                               │
+│  │ Native UI:  │  GPUI Kit (Rust, GPU-accelerated)              │
+│  │  - Open PDF │  In-process pipeline, no IPC bridge            │
+│  │  - Schema   │  Editable schema, provider/model status        │
+│  │  - Compile  │  Activity log + extraction results             │
+│  │  - Extract  │  Scalar fields + transaction rows              │
 │  └─────────────┘                                               │
 └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -43,8 +43,8 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 te
 | `optimus-runtime` | High-Throughput Execution | Wasmtime sandbox (Cranelift), zero-copy FFI, pre-compilation module cache, Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-guest` | Guest Stdlib | `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` — all `no_std` compatible (15+ fns) |
 | `optimus-cli` | CLI Interface | 8 subcommands (extract, batch, cache, grid, ingest, status, benchmark, watch), `--format json|arrow` |
-| `src-tauri` | Tauri Desktop Backend | 15 commands, 18 event types, `tracing-subscriber`, progress streaming, cache management |
-| `src/` | SolidJS Frontend | Tab-based UI, 16 components, spatial graph canvas, schema editor, cache browser, arrow table, log console |
+| `optimus-gpui` | Native Desktop App | GPUI Kit UI, in-process ingest/schema/compile/extract, rfd file picker, activity log, schema editor, results table |
+| `src-tauri/` + `src/` | Retired Tauri/SolidJS shell | Kept for reference only; excluded from the workspace and the default build |
 
 ---
 
@@ -90,17 +90,15 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 te
 - Dynamic `ExtractedRecord` via `HashMap<String, String>`
 - Apache Arrow RecordBatch output (dynamic schema)
 
-### Desktop App (Tauri + SolidJS)
-- Drag-and-drop PDF upload with spatial graph canvas
-- Multi-tab layout: Ingest, Pipeline, Spatial Graph, Schema, Cache, Output
-- Real-time pipeline event streaming (18 event types)
-- Schema editor with JSON validation
-- Cache browser with detail panel, per-entry delete, version badge (v1/v2)
-- Arrow table with Copy JSON / Copy CSV export
-- Error banner with click-to-dismiss
-- Animated processing indicator
-- Log console with auto-scroll + color-coded lines
-- `cacheDir` auto-resolved to `appDataDir()`
+### Native Desktop App (GPUI Kit)
+- Native, GPU-accelerated Rust UI — no webview, no IPC bridge
+- **Open PDF** via native file dialog (`rfd`) → spans, classification, quality, graph, grid, layout ID, cache state
+- **Infer Schema** via LLM with deterministic heuristic fallback; editable schema textarea
+- **Compile** the LLM/template extraction module and **Extract** in-process with Wasmtime
+- Activity log, provider/model status, PDF type, OCR/quality warnings
+- Results pane for scalar fields, `_confidence`, and transaction/line-item rows
+- Cache directory under the OS data dir; UI-saved `config.json` and `optimus.toml` respected
+- Legacy Tauri/SolidJS shell is retired (`src-tauri/`, `src/`) and excluded from the workspace
 
 ---
 
@@ -109,18 +107,20 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 te
 ### Prerequisites
 ```bash
 rustup target add wasm32-unknown-unknown
-bun install             # or npm install
 ```
 
 ### Development
 ```bash
-make dev                # Tauri desktop app (Rust + frontend HMR)
-make dev-frontend       # Vite dev server only
+make dev                # Native GPUI desktop app (cargo run -p optimus-gpui)
 make build              # Build entire workspace (debug)
-make check              # Cargo check + tsc --noEmit
-make test               # All tests (~180)
+make check              # Cargo check (includes the native app)
+make test               # All tests (~186)
 make test-all           # Full CI gate: lint + tests
 ```
+
+The retired Tauri/SolidJS shell is still available for reference via
+`make dev-tauri` / `make dev-frontend`, but it is excluded from the workspace and
+no longer part of the release build.
 
 ### CLI
 ```bash
@@ -139,7 +139,7 @@ make cli-cache-clear
 ```bash
 make build-release      # Optimized build
 make release            # Lint → test → build --release
-make bundle             # Tauri installer (.msi/.dmg/.deb)
+make bundle             # Native release binary (installer packaging TBD)
 ```
 
 ### Lint & Format
@@ -268,7 +268,7 @@ OPTIMUS_LLM_API_KEY=... OPTIMUS_LLM_BASE_URL=... OPTIMUS_LLM_MODEL=... \
 
 ## Test Suite
 
-~180 tests across the workspace (unit + integration), plus 6 `proptest`
+~186 tests across the workspace (unit + integration), plus 6 `proptest`
 property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 
 | Suite | Location |
@@ -277,6 +277,7 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 | Property (core) | `optimus-core/src/{lib,classify,text_quality}.rs` (`proptest`) |
 | Integration (core/router/runtime) | each crate's `tests/` |
 | JIT end-to-end | `optimus-runtime/tests/integration_test.rs` (compiles + runs real WASM) |
+| Native UI | `optimus-gpui/src/main.rs` (result rendering helpers) |
 | Live LLM loop (ignored) | `optimus-runtime/tests/llm_live.rs` (schema + codegen + extraction; needs a key) |
 | Fuzzing (nightly) | `fuzz/fuzz_targets/` — `make fuzz` |
 
@@ -286,8 +287,8 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 
 | Layer | Technology |
 |-------|-----------|
-| Desktop framework | Tauri v2 |
-| Frontend | SolidJS + TypeScript + Vite |
+| Desktop framework | GPUI Kit 0.10 (GPUI + gpui-component) |
+| Native file dialog | `rfd` |
 | PDF ingestion | `memmap2` + `pdf_oxide` |
 | Spatial indexing | `rstar` (R-Tree) |
 | Hashing | BLAKE3 |
@@ -312,11 +313,10 @@ Optimus/
 ├── README.md                  # This file
 ├── Makefile                   # 60+ build/dev/test targets
 ├── optimus.toml               # Runtime configuration
-├── Cargo.toml                 # Workspace root
-├── package.json               # Frontend deps + scripts
-├── vite.config.ts             # Vite config (SolidJS)
-├── tsconfig.json              # TypeScript config
-├── index.html                 # App entry point
+├── Cargo.toml                 # Workspace root (native GPUI app)
+├── optimus-gpui/              # Native desktop app (GPUI Kit, binary `optimus`)
+│   └── src/main.rs            # In-process ingest/schema/compile/extract UI
+├── src-tauri/ + src/          # Retired Tauri/SolidJS shell (not in workspace)
 │
 ├── optimus-core/              # Crate: Ingestion & Spatial Mapping
 │   ├── src/lib.rs             # TextSpan, SpatialGraph, GridConfig, ExtractionError
@@ -346,28 +346,10 @@ Optimus/
 │   ├── src/main.rs            # 8 subcommands (clap)
 │   └── src/commands.rs        # extract, batch, cache, grid, ingest, etc.
 │
-├── src-tauri/                 # Tauri Desktop App
-│   ├── src/lib.rs             # App builder + command registration
-│   ├── src/main.rs            # Entry point + tracing init
-│   └── src/commands.rs        # 15 Tauri commands (modular dir)
+├── src-tauri/ + src/          # Retired Tauri/SolidJS shell (reference only)
+│                              # Excluded from the workspace; see `make dev-tauri`
 │
-├── src/                       # SolidJS Frontend
-│   ├── App.tsx                # Root component, state machine, event wiring
-│   ├── types.ts               # TypeScript interfaces
-│   ├── styles.css             # Dark theme, BEM-like components
-│   ├── main.tsx               # SolidJS entry
-│   ├── lib/
-│   │   ├── commands.ts        # 15 Tauri invoke wrappers
-│   │   └── events.ts          # 18 pipeline event listeners
-│   └── components/
-│       ├── PdfDropZone.tsx     # Upload with Extract + Clear buttons
-│       ├── PipelineInspector.tsx  # 8-step pipeline visualization
-│       ├── SpatialGraphView.tsx   # Canvas-based span renderer
-│       ├── SchemaEditor.tsx       # JSON schema edit/validate
-│       ├── CacheBrowser.tsx       # Cache list + detail panel + delete
-│       ├── ArrowTableView.tsx     # Results table + Copy JSON/CSV
-│       └── LogConsole.tsx         # Color-coded event log
-│
+
 └── graphify-out/              # Knowledge graph outputs
     ├── graph.json             # Node + edge data
     ├── graph.html             # Interactive visualization
