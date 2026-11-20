@@ -1196,9 +1196,21 @@ fn main() {
         }
     }
 
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Optimus — Document Extraction".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(100.), px(80.)),
+            size(px(1280.), px(860.)),
+        ))),
+        ..Default::default()
+    };
+
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
-        open_window(WindowOptions::default(), cx, |window, cx| {
+        open_window(options, cx, |window, cx| {
             cx.new(|cx| OptimusApp::new(window, cx))
         })
         .expect("failed to open Optimus window");
