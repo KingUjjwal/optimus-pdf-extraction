@@ -97,6 +97,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - **Compile** the LLM/template extraction module and **Extract** in-process with Wasmtime
 - Activity log, provider/model status, PDF type, OCR/quality warnings
 - Results pane for scalar fields, `_confidence` levels, and transaction/line-item rows
+- **Batch PDFs** multi-file pipeline with per-file success, layout, field count and cached status
 - **Settings** screen for API key/base URL/model/token budget, saved to `{cache_dir}/config.json`
 - Cache directory under the OS data dir; `optimus.toml` and env overrides still apply
 - `optimus --self-test <pdf>` runs the full in-process pipeline headlessly

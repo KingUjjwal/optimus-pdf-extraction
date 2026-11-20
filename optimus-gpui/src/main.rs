@@ -261,6 +261,104 @@ struct CacheEntryInfo {
     version: u32,
 }
 
+struct BatchEntry {
+    file: String,
+    layout_id: String,
+    success: bool,
+    cached: bool,
+    fields: usize,
+    error: Option<String>,
+    record: Option<serde_json::Value>,
+}
+
+fn run_batch(paths: Vec<PathBuf>, cache_dir: &Path, config: &OptimusConfig) -> Vec<BatchEntry> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?")
+                .to_string();
+            let ingested = match ingest(path, cache_dir, config) {
+                Ok(ingested) => ingested,
+                Err(error) => {
+                    return BatchEntry {
+                        file,
+                        layout_id: String::new(),
+                        success: false,
+                        cached: false,
+                        fields: 0,
+                        error: Some(error),
+                        record: None,
+                    };
+                }
+            };
+
+            let mut error = None;
+            let mut cached = false;
+            let mut record = if ingested.is_cached {
+                match extract(&ingested.layout_id, cache_dir) {
+                    Ok(record) => {
+                        cached = true;
+                        Some(record)
+                    }
+                    Err(e) => {
+                        error = Some(format!("cached extraction failed: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if record.is_none() {
+                match infer_schema(&ingested.spans, &ingested.grid, config) {
+                    Ok(schema) => {
+                        match compile(
+                            &ingested.spans,
+                            &ingested.flat_graph,
+                            &ingested.layout_id,
+                            &schema.schema,
+                            cache_dir,
+                            config,
+                        ) {
+                            Ok(_) => match extract(&ingested.layout_id, cache_dir) {
+                                Ok(value) => {
+                                    record = Some(value);
+                                    error = None;
+                                }
+                                Err(e) => error = Some(e),
+                            },
+                            Err(e) => error = Some(e),
+                        }
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+
+            let fields = record
+                .as_ref()
+                .and_then(|value| value.as_object())
+                .map(|map| {
+                    map.keys()
+                        .filter(|key| key.as_str() != "_confidence")
+                        .count()
+                })
+                .unwrap_or(0);
+            BatchEntry {
+                file,
+                layout_id: ingested.layout_id,
+                success: record.is_some(),
+                cached,
+                fields,
+                error: record.is_none().then_some(error).flatten(),
+                record,
+            }
+        })
+        .collect()
+}
+
 struct OptimusApp {
     path: Option<PathBuf>,
     spans: Vec<TextSpan>,
@@ -282,6 +380,7 @@ struct OptimusApp {
     busy: bool,
     logs: Vec<String>,
     cache_entries: Vec<CacheEntryInfo>,
+    batch_results: Vec<BatchEntry>,
     cache_dir: PathBuf,
     config: OptimusConfig,
     task: Option<Task<()>>,
@@ -379,6 +478,7 @@ impl OptimusApp {
             busy: false,
             logs: vec!["Optimus native UI (GPUI Kit) ready".into()],
             cache_entries: Vec::new(),
+            batch_results: Vec::new(),
             cache_dir,
             config,
             task: None,
@@ -540,6 +640,62 @@ impl OptimusApp {
                         app.log(format!("ERROR: {error}"));
                     }
                 }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_batch(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = "Choose PDFs for batch extraction…".into();
+        self.log("Opening batch file picker");
+        cx.notify();
+
+        let cache_dir = self.cache_dir.clone();
+        let config = self.config.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("PDF", &["pdf"])
+                        .pick_files()
+                })
+                .await;
+            let Some(paths) = picked.filter(|paths| !paths.is_empty()) else {
+                let _ = this.update(cx, |app, cx| {
+                    app.busy = false;
+                    app.status = "Ready — open a PDF to begin".into();
+                    app.log("Batch file picker cancelled");
+                    cx.notify();
+                });
+                return;
+            };
+
+            let results = cx
+                .background_spawn(async move { run_batch(paths, &cache_dir, &config) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                let ok = results.iter().filter(|entry| entry.success).count();
+                app.status = format!("Batch complete: {ok}/{} succeeded", results.len());
+                for entry in &results {
+                    match (&entry.error, entry.success) {
+                        (_, true) => app.log(format!(
+                            "{}: {} fields{}",
+                            entry.file,
+                            entry.fields,
+                            if entry.cached { " (cached)" } else { "" }
+                        )),
+                        (Some(error), false) => app.log(format!("{}: ERROR {error}", entry.file)),
+                        _ => app.log(format!("{}: failed", entry.file)),
+                    }
+                }
+                app.record = None;
+                app.batch_results = results;
+                app.refresh_cache();
                 cx.notify();
             });
         }));
@@ -797,6 +953,54 @@ fn result_rows(record: &serde_json::Value) -> Vec<AnyElement> {
     rows
 }
 
+fn batch_rows(entries: &[BatchEntry]) -> Vec<AnyElement> {
+    entries
+        .iter()
+        .map(|entry| {
+            let status = if entry.success { "OK" } else { "FAIL" };
+            let detail = entry
+                .error
+                .clone()
+                .or_else(|| {
+                    entry.record.as_ref().map(|record| {
+                        let text = serde_json::to_string(record).unwrap_or_default();
+                        if text.chars().count() > 240 {
+                            format!("{}…", text.chars().take(240).collect::<String>())
+                        } else {
+                            text
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            let layout = if entry.layout_id.is_empty() {
+                "—".to_string()
+            } else {
+                entry.layout_id[..12.min(entry.layout_id.len())].to_string()
+            };
+            div()
+                .py_2()
+                .border_b_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().w(px(48.)).font_bold().child(status))
+                        .child(div().flex_1().child(entry.file.clone()))
+                        .child(div().text_sm().child(format!(
+                            "{layout} · {} fields{}",
+                            entry.fields,
+                            if entry.cached { " · cached" } else { "" }
+                        ))),
+                )
+                .child(div().text_sm().child(detail))
+                .into_any_element()
+        })
+        .collect()
+}
+
 fn log_rows(logs: &[String]) -> Vec<AnyElement> {
     logs.iter()
         .rev()
@@ -1000,10 +1204,16 @@ impl Render for OptimusApp {
             })
             .unwrap_or_else(|| "—".into());
         let cache = if self.is_cached { "cached" } else { "new" };
-        let record_rows =
-            self.record.as_ref().map(result_rows).unwrap_or_else(|| {
-                vec![div().child("Run Extract to see results").into_any_element()]
-            });
+        let (result_title, record_rows) = if !self.batch_results.is_empty() {
+            ("Batch results", batch_rows(&self.batch_results))
+        } else {
+            (
+                "Extraction results",
+                self.record.as_ref().map(result_rows).unwrap_or_else(|| {
+                    vec![div().child("Run Extract to see results").into_any_element()]
+                }),
+            )
+        };
         let logs = log_rows(&self.logs);
 
         let info_row = |label: &str, value: String| {
@@ -1096,6 +1306,9 @@ impl Render for OptimusApp {
                                             cx.listener(|this, _, _, cx| this.extract(cx)),
                                         ),
                                     )
+                                    .child(Button::new("batch").label("Batch PDFs").on_click(
+                                        cx.listener(|this, _, _, cx| this.open_batch(cx)),
+                                    ))
                                     .child(Button::new("clear").label("Clear Cache").on_click(
                                         cx.listener(|this, _, _, cx| this.clear_cache(cx)),
                                     )),
@@ -1125,7 +1338,7 @@ impl Render for OptimusApp {
                             .flex_col()
                             .gap_1()
                             .p_4()
-                            .child(div().font_bold().child("Extraction results"))
+                            .child(div().font_bold().child(result_title))
                             .child(
                                 div()
                                     .id("results")
