@@ -80,7 +80,7 @@ Desktop app powered by **Tauri v2 + SolidJS**. CLI for batch/automation. ~180 te
 - Extraction validation loop: runs WASM, checks all schema fields present, LLM fix if missing (max 3 attempts)
 - Artifact caching: `{cache_dir}/{layout_id}/` with `{layout_id}.wasm`, `source.rs`, `manifest.json`
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=4`): stale entries flagged
+- Cache versioning (`CACHE_VERSION=5`): stale entries flagged
 
 ### High-Throughput Extraction
 - Wasmtime JIT execution (Cranelift `OptLevel::Speed`)
@@ -232,7 +232,7 @@ grid_y_bucket = 15
 base_url = "https://api.openai.com/v1"     # OPTIMUS_LLM_BASE_URL
 model = "gpt-4o-mini"                       # OPTIMUS_LLM_MODEL
 # API key via env: OPTIMUS_LLM_API_KEY
-max_tokens_per_call = 4096
+max_tokens_per_call = 16384   # reasoning models need headroom for codegen
 input_cost_per_1m = 0.15
 output_cost_per_1m = 0.60
 
@@ -250,6 +250,20 @@ precompile_on_startup = true
 dir = "./optimus_cache"
 ```
 
+**OpenCode Go:** use `OPTIMUS_LLM_BASE_URL=https://opencode.ai/inference/go/openai/v1`.
+Clients must send a stable `x-opencode-session` header; Optimus derives one
+automatically for `opencode.ai` URLs and accepts an explicit
+`OPTIMUS_LLM_SESSION_ID` override. Pay-as-you-go and free Zen endpoints reject Go
+keys (`402`/`429`).
+
+**Live LLM test:** the schema → codegen → compile → extract loop is covered by
+ignored tests (network + key required):
+
+```sh
+OPTIMUS_LLM_API_KEY=... OPTIMUS_LLM_BASE_URL=... OPTIMUS_LLM_MODEL=... \
+  cargo test -p optimus-runtime --test llm_live -- --ignored --nocapture
+```
+
 ---
 
 ## Test Suite
@@ -263,6 +277,7 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 | Property (core) | `optimus-core/src/{lib,classify,text_quality}.rs` (`proptest`) |
 | Integration (core/router/runtime) | each crate's `tests/` |
 | JIT end-to-end | `optimus-runtime/tests/integration_test.rs` (compiles + runs real WASM) |
+| Live LLM loop (ignored) | `optimus-runtime/tests/llm_live.rs` (schema + codegen + extraction; needs a key) |
 | Fuzzing (nightly) | `fuzz/fuzz_targets/` — `make fuzz` |
 
 ---

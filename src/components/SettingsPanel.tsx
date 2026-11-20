@@ -10,7 +10,7 @@ export default function SettingsPanel({ cacheDir, addLog }: Props) {
   const [apiKey, setApiKey] = createSignal("");
   const [baseUrl, setBaseUrl] = createSignal("https://api.openai.com/v1");
   const [model, setModel] = createSignal("gpt-4o-mini");
-  const [maxTokens, setMaxTokens] = createSignal(4096);
+  const [maxTokens, setMaxTokens] = createSignal(16384);
   const [saving, setSaving] = createSignal(false);
   const [saved, setSaved] = createSignal(false);
 
@@ -85,7 +85,7 @@ export default function SettingsPanel({ cacheDir, addLog }: Props) {
             value={maxTokens()}
             onInput={(e) => {
               const v = parseInt(e.currentTarget.value, 10);
-              setMaxTokens(Number.isFinite(v) ? Math.min(16384, Math.max(1, v)) : 4096);
+              setMaxTokens(Number.isFinite(v) ? Math.min(16384, Math.max(1, v)) : 16384);
             }}
           />
         </div>

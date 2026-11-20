@@ -170,9 +170,9 @@ pub struct LayoutManifest {
 
 /// Bumped whenever the embedded guest stdlib or generated-module contract
 /// changes. Cached WASM built from an older guest must be recompiled instead of
-/// served: v4 changes `find_transaction_rows`/`rows_below` to the downward
-/// multi-page coordinate space and fixes the `_confidence` JSON shape.
-pub const CACHE_VERSION: u32 = 4;
+/// served. v4 changed the multi-page coordinate space and `_confidence` JSON;
+/// v5 adds `table_rows_below` with footer/cell-assignment guards.
+pub const CACHE_VERSION: u32 = 5;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`
@@ -532,6 +532,10 @@ pub async fn compile_extraction_logic_with_flat_graph(
         crate::display_id(layout_id),
         config.max_extraction_retries,
     );
+    // A recompiled fix can build successfully yet fail to export `extract`
+    // (e.g. the model dropped `#[no_mangle]`). Surface that as the next
+    // runtime error instead of executing stale bytes or silently retrying.
+    let mut pending_recompile_error: Option<String> = None;
     loop {
         // Extraction fixes are LLM calls too. Without this guard the loop could
         // spend unbounded money before its retry counter tripped; only the
@@ -547,31 +551,41 @@ pub async fn compile_extraction_logic_with_flat_graph(
         extraction_attempts += 1;
 
         let exec_error: Option<String>;
-        let output_json = match run_wasm_module(&wasm_bytes, &flat_graph) {
-            Ok(json) => {
-                exec_error = None;
-                json
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                exec_error = Some(msg.clone());
-                tracing::warn!(
-                    "WASM execution failed for {} (attempt {}/{}): {}",
-                    crate::display_id(layout_id),
-                    extraction_attempts,
-                    config.max_extraction_retries,
-                    msg,
-                );
-                if extraction_attempts >= config.max_extraction_retries {
-                    let _ = fs::remove_file(&rs_path);
-                    let _ = fs::remove_file(&wasm_path);
-                    return Err(anyhow!(
-                        "WASM execution failed after {} extraction attempts: {}",
-                        extraction_attempts,
-                        msg,
-                    ));
+        let output_json = if let Some(err) = pending_recompile_error.take() {
+            tracing::warn!(
+                "fix recompile produced no usable module for {}: {}",
+                crate::display_id(layout_id),
+                err
+            );
+            exec_error = Some(err);
+            String::new()
+        } else {
+            match run_wasm_module(&wasm_bytes, &flat_graph) {
+                Ok(json) => {
+                    exec_error = None;
+                    json
                 }
-                String::new()
+                Err(e) => {
+                    let msg = e.to_string();
+                    exec_error = Some(msg.clone());
+                    tracing::warn!(
+                        "WASM execution failed for {} (attempt {}/{}): {}",
+                        crate::display_id(layout_id),
+                        extraction_attempts,
+                        config.max_extraction_retries,
+                        msg,
+                    );
+                    if extraction_attempts >= config.max_extraction_retries {
+                        let _ = fs::remove_file(&rs_path);
+                        let _ = fs::remove_file(&wasm_path);
+                        return Err(anyhow!(
+                            "WASM execution failed after {} extraction attempts: {}",
+                            extraction_attempts,
+                            msg,
+                        ));
+                    }
+                    String::new()
+                }
             }
         };
 
@@ -712,12 +726,33 @@ pub async fn compile_extraction_logic_with_flat_graph(
         tracing::info!("recompile OK → {:.2}s", rec_elapsed.as_secs_f64());
 
         let compiled_wasm = wasm_artifact_path(&wasm_target_dir, layout_id);
-        if let Ok(bytes) = fs::read(&compiled_wasm) {
-            fs::write(&wasm_path, &bytes)?;
-            wasm_bytes = bytes;
-        } else {
-            tracing::error!("Could not read recompiled WASM");
-            return Err(anyhow!("Could not read recompiled WASM"));
+        let bytes = match fs::read(&compiled_wasm) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!("Could not read recompiled WASM {:?}: {}", compiled_wasm, e);
+                return Err(anyhow!("Could not read recompiled WASM: {}", e));
+            }
+        };
+        match wasm_exports(&bytes) {
+            Ok(exports) if exports.iter().any(|e| e == "extract") => {
+                fs::write(&wasm_path, &bytes)?;
+                wasm_bytes = bytes;
+            }
+            Ok(exports) => {
+                // Keep the previous module in `wasm_bytes`; the next loop
+                // iteration feeds this error to the LLM instead of executing a
+                // module that can never be called.
+                pending_recompile_error = Some(format!(
+                    "recompiled module exports [{}] but has no 'extract' export",
+                    exports.join(", ")
+                ));
+                continue;
+            }
+            Err(e) => {
+                pending_recompile_error =
+                    Some(format!("could not inspect recompiled wasm exports: {}", e));
+                continue;
+            }
         }
     }
 
@@ -1095,6 +1130,14 @@ mod tests {
         assert!(cost_limit_exceeded(&tracker, "layout-a", &config));
         // Budgets are per layout, not shared.
         assert!(!cost_limit_exceeded(&tracker, "layout-b", &config));
+    }
+
+    #[test]
+    fn empty_wasm_module_has_no_extract_export() {
+        // Minimal valid WASM header: a fix recompile that builds this must be
+        // rejected before `run_wasm_module` is asked for `extract`.
+        let exports = wasm_exports(b"\0asm\x01\0\0\0").expect("valid empty module");
+        assert!(!exports.iter().any(|e| e == "extract"), "{exports:?}");
     }
 
     #[test]

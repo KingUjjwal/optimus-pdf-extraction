@@ -304,18 +304,102 @@ pub fn find_transaction_rows(graph: &[FlatGraphLine], y_tol: f32) -> Vec<Vec<&Fl
 /// Picks the cell in `row` whose x-center is closest to `header`'s x-center.
 /// Returns None when the row has no span in that column's band.
 pub fn cell_for_header<'a>(row: &[&'a FlatGraphLine], header: &FlatGraphLine) -> Option<&'a str> {
+    let used = vec![false; row.len()];
+    nearest_cell_index(row, header, &used).map(|i| row[i].text.as_str())
+}
+
+/// Index of the nearest unused cell to `header`'s x-center, or None when every
+/// cell has already been claimed by another column.
+fn nearest_cell_index(
+    row: &[&FlatGraphLine],
+    header: &FlatGraphLine,
+    used: &[bool],
+) -> Option<usize> {
     let header_cx = (header.x0 + header.x1) / 2.0;
-    let mut best: Option<&FlatGraphLine> = None;
+    let mut best: Option<usize> = None;
     let mut best_dist = f32::MAX;
-    for l in row {
+    for (i, l) in row.iter().enumerate() {
+        if used.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let cx = (l.x0 + l.x1) / 2.0;
         let dist = (cx - header_cx).abs();
         if dist < best_dist {
             best_dist = dist;
-            best = Some(l);
+            best = Some(i);
         }
     }
-    best.map(|l| l.text.as_str())
+    best
+}
+
+/// True for summary/footer rows that end a table (`Total:`, `Subtotal`, ...).
+fn is_table_footer(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    matches!(
+        t.as_str(),
+        "total"
+            | "subtotal"
+            | "sub total"
+            | "grand total"
+            | "amount due"
+            | "balance"
+            | "closing balance"
+            | "net total"
+    ) || t.starts_with("total ")
+        || t.starts_with("subtotal ")
+}
+
+/// Extracts a non-date table in one call: resolves each `(header label, output
+/// key)` column, anchors on the topmost header's y, collects the rows below it,
+/// and renders each with [`row_to_object`].
+///
+/// This is the deterministic helper generated code should use for line-item /
+/// product tables (no date cells to anchor on). Missing headers are skipped,
+/// keeping `columns`/`headers` aligned; an empty result means no header matched.
+pub fn table_rows_below(
+    graph: &[FlatGraphLine],
+    columns: &[(&str, &str)],
+    y_tol: f32,
+) -> Vec<Vec<(String, String)>> {
+    let mut headers: Vec<&FlatGraphLine> = Vec::new();
+    let mut cols: Vec<(&str, &str)> = Vec::new();
+    for (label, key) in columns {
+        if let Some(header) = find_header(graph, label) {
+            headers.push(header);
+            cols.push((*label, *key));
+        }
+    }
+    let Some(top_y) = headers.iter().map(|h| h.y0).reduce(f32::max) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows_below(graph, top_y, y_tol) {
+        // Stop at a summary row ("Total:", "Subtotal", ...) so it is not
+        // emitted as another line item. The leftmost cell identifies the row.
+        let leftmost = row
+            .iter()
+            .min_by(|a, b| a.x0.total_cmp(&b.x0))
+            .map(|l| l.text.as_str())
+            .unwrap_or("");
+        if is_table_footer(leftmost) {
+            break;
+        }
+        let obj = row_to_object(&row, &cols, &headers);
+        if obj
+            .iter()
+            .any(|(_, v)| v != "Unknown" && !v.trim().is_empty())
+        {
+            out.push(obj);
+        }
+    }
+    out
 }
 
 /// Renders a row object for the given column (label, key) pairs using `cell_for_header`.
@@ -324,16 +408,42 @@ pub fn row_to_object(
     columns: &[(&str, &str)],
     headers: &[&FlatGraphLine],
 ) -> Vec<(String, String)> {
-    let mut obj = Vec::new();
-    for (i, (_, key)) in columns.iter().enumerate() {
-        let h = headers.get(i).copied();
-        let val = match h {
-            Some(h) => cell_for_header(row, h).unwrap_or("Unknown").to_string(),
-            None => "Unknown".to_string(),
-        };
-        obj.push((key.to_string(), val));
+    // Assign each physical cell to at most one column, globally by nearest
+    // x-center distance. Greedy per-column assignment let an early column steal
+    // a cell that belonged to a much closer later column ("Total:" + amount).
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    for (ci, header) in headers.iter().enumerate() {
+        let header_cx = (header.x0 + header.x1) / 2.0;
+        for (ri, cell) in row.iter().enumerate() {
+            let cx = (cell.x0 + cell.x1) / 2.0;
+            pairs.push(((cx - header_cx).abs(), ci, ri));
+        }
     }
-    obj
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut used_cells = vec![false; row.len()];
+    let mut used_cols = vec![false; columns.len()];
+    let mut values: Vec<Option<String>> = vec![None; columns.len()];
+    for (_, ci, ri) in pairs {
+        if used_cols.get(ci).copied().unwrap_or(true) || used_cells.get(ri).copied().unwrap_or(true)
+        {
+            continue;
+        }
+        used_cols[ci] = true;
+        used_cells[ri] = true;
+        values[ci] = Some(row[ri].text.clone());
+    }
+
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, key))| {
+            (
+                key.to_string(),
+                values[i].take().unwrap_or_else(|| "Unknown".to_string()),
+            )
+        })
+        .collect()
 }
 
 /// True when a cell looks like a transaction date. Accepts `DD-MMM-YYYY` plus
@@ -760,6 +870,65 @@ mod tests {
         for (label, value) in labels.iter().zip(values.iter()) {
             assert_eq!(value, &find_label_value(&graph, label));
         }
+    }
+
+    #[test]
+    fn test_table_rows_below_non_date_table() {
+        // Header at y=100, two rows below (y=80/60), no date cells.
+        let input = "Description|None|None|None|None|10.0|100.0|80.0|108.0\n\
+                     Quantity|None|None|None|None|200.0|100.0|240.0|108.0\n\
+                     Cloud Hosting|None|None|None|None|10.0|80.0|80.0|88.0\n\
+                     Serverless|None|None|None|None|200.0|80.0|240.0|88.0\n\
+                     Widget|None|None|None|None|10.0|60.0|80.0|68.0\n\
+                     Gadget|None|None|None|None|200.0|60.0|240.0|68.0\n\
+                     Total:|None|None|None|None|10.0|40.0|60.0|48.0\n\
+                     500.50|None|None|None|None|200.0|40.0|240.0|48.0\n";
+        let graph = parse_flat_graph(input);
+        let rows = table_rows_below(
+            &graph,
+            &[("Description", "description"), ("Quantity", "quantity")],
+            3.0,
+        );
+        assert_eq!(
+            rows.len(),
+            2,
+            "footer row must not be a line item: {rows:?}"
+        );
+        assert_eq!(rows[0][0], ("description".into(), "Cloud Hosting".into()));
+        assert_eq!(rows[0][1], ("quantity".into(), "Serverless".into()));
+        assert_eq!(rows[1][0], ("description".into(), "Widget".into()));
+        assert_eq!(rows[1][1], ("quantity".into(), "Gadget".into()));
+    }
+
+    #[test]
+    fn test_row_to_object_does_not_duplicate_a_cell() {
+        let input = "Description|None|None|None|None|10.0|100.0|80.0|108.0\n\
+                     Quantity|None|None|None|None|200.0|100.0|240.0|108.0\n\
+                     Amount|None|None|None|None|400.0|100.0|450.0|108.0\n\
+                     Total:|None|None|None|None|10.0|80.0|60.0|88.0\n\
+                     500.50|None|None|None|None|400.0|80.0|450.0|88.0\n";
+        let graph = parse_flat_graph(input);
+        let desc = find_header(&graph, "Description").unwrap();
+        let qty = find_header(&graph, "Quantity").unwrap();
+        let amount = find_header(&graph, "Amount").unwrap();
+        let row: Vec<&FlatGraphLine> = graph.iter().filter(|l| l.y0 < 100.0).collect();
+        let obj = row_to_object(
+            &row,
+            &[
+                ("Description", "description"),
+                ("Quantity", "quantity"),
+                ("Amount", "amount"),
+            ],
+            &[desc, qty, amount],
+        );
+        let total_count = obj.iter().filter(|(_, v)| v == "Total:").count();
+        assert_eq!(total_count, 1, "a cell must map to one column: {obj:?}");
+        assert_eq!(
+            obj.iter()
+                .find(|(k, _)| k == "amount")
+                .map(|(_, v)| v.as_str()),
+            Some("500.50")
+        );
     }
 
     #[test]

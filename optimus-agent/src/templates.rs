@@ -22,6 +22,29 @@ Example:
 
 Reply with the JSON object only, no explanation, no markdown fences.";
 
+/// Exact guest API surface for codegen and fix prompts. Keeping this in the user
+/// message (not only the initial system prompt) stops fix loops from inventing
+/// variants such as `JsonValue::Object` or passing `&[&str]` where the helpers
+/// expect `&[(&str, &str)]`.
+const GUEST_API_REFERENCE: &str = "\
+Guest API (`use optimus_guest::*;`):
+- `JsonValue` has EXACTLY two variants: `Str(String)` and `Array(Vec<Vec<(String, String)>>)`.
+  There is no `Object` variant. Row objects are `Vec<(String, String)>`.
+- `find_label_value(&graph, \"Label:\") -> Option<String>`
+- `find_label_values(&graph, &[\"A:\", \"B:\"]) -> Vec<Option<String>>`
+- `find_header(&graph, \"Header\") -> Option<&FlatGraphLine>`
+- `rows_below(&graph, above_y: f32, y_tol: f32) -> Vec<Vec<&FlatGraphLine>>`
+- `row_to_object(row: &[&FlatGraphLine], columns: &[(&str, &str)], headers: &[&FlatGraphLine]) -> Vec<(String, String)>`
+- `table_rows_below(&graph, &[(\"Header\", \"key\"), ...], y_tol) -> Vec<Vec<(String, String)>>`
+  (resolves headers, anchors on the topmost header, returns rows below)
+- `find_transaction_rows(&graph, y_tol) -> Vec<Vec<&FlatGraphLine>>` (date-anchored)
+- `emit_json(&[(&str, &str)]) -> Vec<u8>`
+- `emit_json_typed(&[(&str, JsonValue)]) -> Vec<u8>`
+- `emit_json_typed_with_confidence(&[(&str, JsonValue)], &[(&str, &str)]) -> Vec<u8>`
+- All emit functions already return the 4-byte length-prefixed bytes; return
+  `Box::into_raw(bytes.into_boxed_slice()) as *mut u8`. Do NOT call `.into_bytes()`
+  on the result (it is already `Vec<u8>`).";
+
 /// Max characters of any single embedded blob in a prompt. Bounds token spend;
 /// the model is told when content was elided so it does not hallucinate a schema
 /// over a truncated tail.
@@ -77,7 +100,8 @@ pub extern \"C\" fn extract(ptr: *const u8, len: usize) -> *mut u8 { ... }
 The input is a flat spatial graph, one line per span:
   text|top_neighbor|bottom_neighbor|left_neighbor|right_neighbor|x0|y0|x1|y1
 The last four coordinate fields are optional (legacy 5-field lines default to 0.0).
-Coordinates grow upward with y; multi-page documents offset each page's y.
+Coordinates grow upward with y. Multi-page documents stack pages downward: page 1 has the
+largest y, later pages have smaller y, so descending y is reading order.
 
 Rules:
 - Use `optimus_guest::*` which provides `parse_flat_graph`, `find_right_of`, `find_left_of`, `find_below`, `find_top_of`, `find_label_value`, `find_label_values`, `find_header`, `rows_below`, `cell_for_header`, `row_to_object`, `find_transaction_rows`, `looks_like_date`, `emit_json`, and `emit_json_typed`.
@@ -85,7 +109,11 @@ Rules:
 - The entry point MUST be `#[no_mangle] pub extern \"C\" fn extract(ptr: *const u8, len: usize) -> *mut u8`.
 - Parse the input `ptr` and `len` into a `&str`, then call `parse_flat_graph` to get a `Vec<FlatGraphLine>`.
 - For key-value fields: when there are several scalar fields, call `find_label_values(&graph, &[\"Label A:\", \"Label B:\"])` once (returns a `Vec<Option<String>>` in the same order) — it builds a text index once instead of scanning the graph per field. For a single field use `find_label_value(&graph, \"Label:\")`. Both handle a standalone `Label:` span with a right-neighbor value and an inline `Label: value` span. Fall back to `find_right_of`.
-- For transaction/table rows: use `find_transaction_rows(&graph, y_tol)` (anchors rows on DD-MMM-YYYY date cells, page-independent) then `cell_for_header(row, header)` to pick the cell nearest each header's x-center, and build row objects with `row_to_object`.
+- For date-anchored transaction rows: use `find_transaction_rows(&graph, y_tol)` (anchors rows on DD-MMM-YYYY date cells, page-independent, returned top-to-bottom) then `cell_for_header(row, header)` and `row_to_object`.
+- For non-date tables (line items, product lists): use `table_rows_below(&graph, &[(\"Description\",\"description\"), (\"Amount\",\"amount\")], y_tol)`; it returns `Vec<Vec<(String, String)>>` ready for `JsonValue::Array`. Do not hand-roll header/rows logic unless a helper is insufficient.
+- `JsonValue` has only `Str(String)` and `Array(Vec<Vec<(String, String)>>)` — never construct `JsonValue::Object`.
+- The emit functions already return length-prefixed `Vec<u8>`; return `Box::into_raw(bytes.into_boxed_slice()) as *mut u8` directly. Do not call `.into_bytes()`.
+- `find_label_value` prefers a right neighbour, then a below neighbour (form-style `Bill To:` with the value on the next line), then inline `Label: value`.
 - Scalars: output JSON using `emit_json(&[(\"field1\", val1), ...])` (all values strings).
 - Tables/arrays: use `emit_json_typed(&[(\"field1\", JsonValue::Str(v)), (\"rows\", JsonValue::Array(rows))])` where each row is a `Vec<(String, String)>` of (output_key, value).
 - Confidence: when a field came from an exact label match (e.g. `find_label_value` on a known label), use `emit_json_typed_with_confidence(&[(\"field\", JsonValue::Str(v)), ...], &[(\"field\", \"exact\")])`; use `\"heuristic\"` for right-neighbor/below guesses and `\"fuzzy\"` for unfound fields. All three emitters are valid; confidence is optional.
@@ -97,7 +125,7 @@ pub fn code_generation_user(schema: &str, flat_graph: &str, layout_priors: Optio
     // The flat graph duplicates each neighbour's text up to 5×, so it can dwarf
     // the rest of the prompt on large documents — cap it.
     let graph = cap_blob(flat_graph, MAX_PROMPT_BLOB_CHARS);
-    match layout_priors {
+    let base = match layout_priors {
         Some(priors) if !priors.trim().is_empty() => format!(
             "Target schema: {}\n\n\
              Layout priors (deterministically detected — trust these cell/row hints):\n{}\n\n\
@@ -110,7 +138,8 @@ pub fn code_generation_user(schema: &str, flat_graph: &str, layout_priors: Optio
             "Target schema: {}\n\nFlat spatial graph:\n{}",
             schema, graph
         ),
-    }
+    };
+    format!("{}\n\n{}", GUEST_API_REFERENCE, base)
 }
 
 pub const COMPILATION_FIX_SYSTEM: &str = "\
@@ -120,7 +149,8 @@ Return ONLY the corrected complete Rust code, no explanation, no markdown.";
 
 pub fn compilation_fix_user(rust_code: &str, stderr: &str) -> String {
     format!(
-        "Compilation errors:\n{}\n\nRust code:\n{}",
+        "{}\n\nCompilation errors:\n{}\n\nRust code:\n{}",
+        GUEST_API_REFERENCE,
         filter_stderr(stderr),
         cap_blob(rust_code, 24_000)
     )
@@ -133,7 +163,8 @@ Return ONLY the corrected complete Rust code, no explanation, no markdown.";
 
 pub fn extraction_fix_user(rust_code: &str, expected: &str, actual: &str) -> String {
     format!(
-        "Expected extraction: {}\nActual extraction: {}\n\nRust code:\n{}",
+        "{}\n\nExpected extraction: {}\nActual extraction: {}\n\nRust code:\n{}",
+        GUEST_API_REFERENCE,
         cap_blob(expected, 4_000),
         cap_blob(actual, 4_000),
         cap_blob(rust_code, 24_000)
@@ -145,7 +176,8 @@ pub fn extraction_fix_user(rust_code: &str, expected: &str, actual: &str) -> Str
 /// exhaustion). Includes the actual runtime error so the LLM can repair it.
 pub fn extraction_runtime_fix_user(rust_code: &str, expected: &str, error: &str) -> String {
     format!(
-        "The WASM module crashed during extraction.\nExpected schema: {}\nRuntime error:\n{}\n\nRust code:\n{}",
+        "{}\n\nThe WASM module crashed during extraction.\nExpected schema: {}\nRuntime error:\n{}\n\nRust code:\n{}",
+        GUEST_API_REFERENCE,
         cap_blob(expected, 4_000),
         cap_blob(error, 2_000),
         cap_blob(rust_code, 24_000)
@@ -181,6 +213,21 @@ mod tests {
         assert!(out.contains("error[E0308]"));
         assert!(out.contains("warning"));
         assert!(!out.contains("Compiling foo"));
+    }
+
+    #[test]
+    fn codegen_and_fix_prompts_carry_the_exact_guest_api() {
+        let user = code_generation_user("{}", "graph", None);
+        assert!(user.contains("JsonValue"));
+        assert!(user.contains("table_rows_below"));
+        assert!(user.contains("no `Object` variant"));
+
+        let fix = compilation_fix_user("fn extract() {}", "error[E0308]: boom");
+        assert!(fix.contains("table_rows_below"));
+        assert!(fix.contains("Do NOT call `.into_bytes()`"));
+
+        let extract_fix = extraction_fix_user("fn extract() {}", "{}", "{}");
+        assert!(extract_fix.contains("table_rows_below"));
     }
 
     #[test]

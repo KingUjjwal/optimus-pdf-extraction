@@ -69,6 +69,8 @@ struct ChatResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,25 +131,54 @@ struct ProviderBase {
     client: reqwest::Client,
     input_cost_per_1m: f64,
     output_cost_per_1m: f64,
+    /// Additional request headers (e.g. OpenCode Go's session affinity).
+    extra_headers: Vec<(String, String)>,
+}
+
+/// OpenCode Go requires a stable per-conversation `x-opencode-session` header;
+/// requests without it are rejected with `MissingSessionID`. Allow an explicit
+/// env value, otherwise derive a stable-per-process id for opencode.ai
+/// endpoints. Other providers get no extra header.
+fn session_id_for(base_url: &str) -> Option<String> {
+    if let Ok(id) = std::env::var("OPTIMUS_LLM_SESSION_ID") {
+        let id = id.trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    if base_url.contains("opencode.ai") {
+        Some(format!("{:016x}{:016x}", pseudo_random(), pseudo_random()))
+    } else {
+        None
+    }
 }
 
 impl ProviderBase {
     fn new(config: &LlmConfig) -> Self {
         // A hung provider must not stall the compile loop forever: bound the
         // whole request and the connect phase.
+        // Code generation (especially a full table extractor) routinely takes
+        // over 90 seconds on reasoning-capable models; time out only after a
+        // generous window so the compile loop is not starved by transport.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(180))
             .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let base_url = config.base_url.trim_end_matches('/').to_string();
+        let mut extra_headers = Vec::new();
+        if let Some(session) = session_id_for(&base_url) {
+            extra_headers.push(("x-opencode-session".to_string(), session));
+        }
         Self {
             api_key: config.api_key.clone().unwrap_or_default(),
-            base_url: config.base_url.trim_end_matches('/').to_string(),
+            base_url,
             model: config.model.clone(),
             max_tokens: config.max_tokens_per_call,
             client,
             input_cost_per_1m: config.input_cost_per_1m,
             output_cost_per_1m: config.output_cost_per_1m,
+            extra_headers,
         }
     }
 
@@ -285,12 +316,17 @@ impl LlmProvider for ChatProvider {
             .base
             .send_with_retry(
                 || {
-                    self.base
+                    let mut req = self
+                        .base
                         .client
                         .post(&endpoint)
                         .header("Authorization", format!("Bearer {}", self.base.api_key))
                         .header("Content-Type", "application/json")
-                        .json(&body)
+                        .json(&body);
+                    for (name, value) in &self.base.extra_headers {
+                        req = req.header(name, value);
+                    }
+                    req
                 },
                 3,
             )
@@ -309,12 +345,21 @@ impl LlmProvider for ChatProvider {
         }
 
         let resp: ChatResponse = response.json().await?;
-        let content = resp
+        let choice = resp
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
-            .unwrap_or_default();
+            .ok_or_else(|| anyhow::anyhow!("LLM response contained no choices"))?;
+        let content = choice.message.content;
+        if content.trim().is_empty() {
+            // Reasoning models can spend the whole output budget on hidden
+            // reasoning and return an empty `content`; silently compiling the
+            // empty string wasted a full compile loop in testing.
+            return Err(anyhow::anyhow!(
+                "LLM returned empty content (finish_reason={:?}); increase max_tokens or lower reasoning effort",
+                choice.finish_reason
+            ));
+        }
 
         let usage = if let Some(u) = resp.usage {
             let input_tokens = u.prompt_tokens.unwrap_or(0) as usize;
@@ -395,13 +440,18 @@ impl LlmProvider for AnthropicProvider {
             .base
             .send_with_retry(
                 || {
-                    self.base
+                    let mut req = self
+                        .base
                         .client
                         .post(&endpoint)
                         .header("x-api-key", &self.base.api_key)
                         .header("anthropic-version", "2023-06-01")
                         .header("Content-Type", "application/json")
-                        .json(&body)
+                        .json(&body);
+                    for (name, value) in &self.base.extra_headers {
+                        req = req.header(name, value);
+                    }
+                    req
                 },
                 3,
             )
@@ -425,7 +475,12 @@ impl LlmProvider for AnthropicProvider {
             .into_iter()
             .next()
             .map(|c| c.text)
-            .unwrap_or_default();
+            .ok_or_else(|| anyhow::anyhow!("Anthropic response contained no content blocks"))?;
+        if content.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "Anthropic returned empty content (possibly truncated); increase max_tokens"
+            ));
+        }
 
         let usage = if let Some(u) = resp.usage {
             let input_tokens = u.input_tokens.unwrap_or(0) as usize;

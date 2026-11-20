@@ -20,7 +20,7 @@ include_font_size = true
 # Ollama:  "http://localhost:11434/v1"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
-max_tokens_per_call = 4096
+max_tokens_per_call = 16384
 # Cost estimates per 1M tokens (USD)
 input_cost_per_1m = 0.15
 output_cost_per_1m = 0.60

@@ -154,7 +154,7 @@ impl Default for LlmConfig {
             api_key: None,
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o-mini".into(),
-            max_tokens_per_call: 4096,
+            max_tokens_per_call: 16384,
             provider_enabled: false,
             input_cost_per_1m: 0.15,
             output_cost_per_1m: 0.60,
@@ -212,7 +212,7 @@ impl OptimusConfig {
                 max_tokens_per_call: std::env::var("OPTIMUS_LLM_MAX_TOKENS")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
-                    .unwrap_or(4096)
+                    .unwrap_or(16384)
                     .clamp(1, 16384),
                 provider_enabled,
                 input_cost_per_1m: std::env::var("OPTIMUS_LLM_INPUT_COST")

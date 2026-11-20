@@ -26,7 +26,7 @@ export default function CacheBrowser(props: Props) {
           {(entry) => {
             const isOpen = () => expanded() === entry.layout_id;
             // Must track `CACHE_VERSION` in optimus-agent/src/compiler.rs.
-            const versionCurrent = entry.cache_version >= 4;
+            const versionCurrent = entry.cache_version >= 5;
             return (
               <div class="cache-item" onClick={() => toggle(entry.layout_id)}>
                 <div class="cache-item-header">

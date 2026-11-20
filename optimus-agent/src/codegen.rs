@@ -170,19 +170,11 @@ fn build_array_block(field: &SchemaField, ident: &str) -> String {
     const {arr_upper}_COLS: [(&str, &str); {n}] = [
 {cols_list}
     ];
-    let mut {arr}_headers: Vec<&FlatGraphLine> = Vec::new();
-    let mut {arr}_cols: Vec<(&str, &str)> = Vec::new();
-    for (label, key) in {arr_upper}_COLS.iter() {{
-        if let Some(h) = find_header(&graph, label) {{
-            {arr}_headers.push(h);
-            {arr}_cols.push((*label, *key));
-        }}
-    }}
-    let mut {arr}_rows: Vec<Vec<(String, String)>> = Vec::new();
-    for row in find_transaction_rows(&graph, 2.0) {{
-        let obj = row_to_object(&row, &{arr}_cols, &{arr}_headers);
-        {arr}_rows.push(obj);
-    }}
+    // Handles date-anchored statements and non-date line-item tables alike:
+    // resolves the columns' headers, collects the rows below them and stops at
+    // summary/footer rows.
+    let mut {arr}_rows: Vec<Vec<(String, String)>> =
+        table_rows_below(&graph, &{arr_upper}_COLS, 2.0);
 "#,
         arr = arr,
         arr_upper = arr.to_uppercase(),
@@ -441,8 +433,7 @@ mod tests {
         let fields = parse_schema_fields(schema).unwrap();
         let code = build_code_template(&fields);
         assert!(code.contains("TRANSACTIONS_COLS"));
-        assert!(code.contains("find_transaction_rows"));
-        assert!(code.contains("row_to_object"));
+        assert!(code.contains("table_rows_below"));
         assert!(code.contains("JsonValue::Array"));
     }
 

@@ -52,6 +52,54 @@ fn test_full_pipeline_from_bytes() {
 }
 
 #[test]
+fn offline_array_schema_extracts_line_items() {
+    // Non-date table: the deterministic template must use table_rows_below and
+    // stop at the Total row, without requiring any LLM.
+    // The in-memory synthetic invoice has no line items; use the ReportLab
+    // fixture that includes the non-date table.
+    let spans = optimus_core::extract_spans("../optimus-core/tests/fixtures/invoice.pdf")
+        .expect("extract invoice fixture");
+    let graph = build_spatial_graph(&spans);
+    let core_spans: Vec<_> = graph.nodes.iter().map(|n| n.span.clone()).collect();
+    let layout_id = calculate_layout_id(&core_spans);
+    let flat_graph = serialize_flat_graph(&graph);
+
+    let schema = r#"{
+        "line_items": {
+            "type": "array",
+            "columns": {
+                "Description": "description",
+                "Quantity": "quantity",
+                "Unit Price": "unit_price",
+                "Amount": "amount"
+            }
+        }
+    }"#;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let wasm = compile_extraction_logic(&layout_id, &graph, schema, cache_dir.path())
+        .expect("offline array compile");
+    let host = WasmHost::new();
+    let out = host
+        .execute_extraction(&layout_id, &wasm, &flat_graph)
+        .expect("offline array extraction");
+    let record: ExtractedRecord = serde_json::from_str(&out).unwrap();
+    let items = record
+        .fields
+        .get("line_items")
+        .and_then(|v| v.as_array())
+        .expect("line_items array");
+    let descriptions: Vec<&str> = items
+        .iter()
+        .filter_map(|r| r.get("description").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        descriptions,
+        vec!["Cloud Database Hosting", "Serverless Compute"],
+        "unexpected rows: {out}"
+    );
+}
+
+#[test]
 fn test_process_pdfs_parallel_single() {
     let pdf_bytes = invoice_pdf_bytes();
     let dir = tempfile::tempdir().unwrap();
