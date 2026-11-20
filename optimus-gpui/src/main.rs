@@ -27,7 +27,7 @@ use optimus_core::{
     TextSpan,
 };
 use optimus_gpui::{clamp_tokens, value_text};
-use optimus_router::{calculate_layout_id, is_layout_cached};
+use optimus_router::{calculate_layout_id, is_layout_cached, LayoutDb};
 use optimus_runtime::{parse_extracted_with_confidence, WasmHost};
 
 const DEFAULT_SCHEMA: &str = r#"{"invoice_number":"string","date":"string","total":"string"}"#;
@@ -253,6 +253,14 @@ fn extract(layout_id: &str, cache_dir: &Path) -> Result<serde_json::Value, Strin
 // View
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct CacheEntryInfo {
+    id: String,
+    schema: String,
+    model: String,
+    version: u32,
+}
+
 struct OptimusApp {
     path: Option<PathBuf>,
     spans: Vec<TextSpan>,
@@ -273,6 +281,7 @@ struct OptimusApp {
     provider_label: String,
     busy: bool,
     logs: Vec<String>,
+    cache_entries: Vec<CacheEntryInfo>,
     cache_dir: PathBuf,
     config: OptimusConfig,
     task: Option<Task<()>>,
@@ -349,7 +358,7 @@ impl OptimusApp {
         let model_input = cx.new(|cx| InputState::new(window, cx).default_value(model));
         let max_tokens_input = cx.new(|cx| InputState::new(window, cx).default_value(max_tokens));
 
-        Self {
+        let mut app = Self {
             path: None,
             spans: Vec::new(),
             grid: String::new(),
@@ -369,10 +378,59 @@ impl OptimusApp {
             provider_label: provider_summary(&config),
             busy: false,
             logs: vec!["Optimus native UI (GPUI Kit) ready".into()],
+            cache_entries: Vec::new(),
             cache_dir,
             config,
             task: None,
+        };
+        app.refresh_cache();
+        app
+    }
+
+    fn refresh_cache(&mut self) {
+        let mut entries = Vec::new();
+        if let Ok(db) = LayoutDb::open(&self.cache_dir) {
+            for id in db.list_layouts() {
+                let manifest_path = self.cache_dir.join(&id).join("manifest.json");
+                let manifest = std::fs::read_to_string(&manifest_path)
+                    .ok()
+                    .and_then(|json| {
+                        serde_json::from_str::<optimus_agent::LayoutManifest>(&json).ok()
+                    });
+                entries.push(CacheEntryInfo {
+                    id,
+                    schema: manifest
+                        .as_ref()
+                        .map(|m| m.schema.clone())
+                        .unwrap_or_else(|| "?".into()),
+                    model: manifest
+                        .as_ref()
+                        .map(|m| m.model.clone())
+                        .unwrap_or_else(|| "?".into()),
+                    version: manifest.as_ref().map(|m| m.cache_version).unwrap_or(0),
+                });
+            }
         }
+        self.cache_entries = entries;
+    }
+
+    fn delete_cache_entry(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !optimus_router::is_valid_layout_id(id) {
+            self.log(format!("Refusing to delete invalid layout id {id:?}"));
+            cx.notify();
+            return;
+        }
+        if let Ok(db) = LayoutDb::open(&self.cache_dir) {
+            let _ = db.remove(id);
+        }
+        let _ = std::fs::remove_dir_all(self.cache_dir.join(id));
+        let _ = std::fs::remove_file(self.cache_dir.join(format!("{id}.wasm")));
+        if self.layout_id == id {
+            self.is_cached = false;
+        }
+        self.log(format!("Deleted cached layout {}", &id[..16.min(id.len())]));
+        self.refresh_cache();
+        cx.notify();
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
@@ -578,6 +636,7 @@ impl OptimusApp {
                 match result {
                     Ok(outcome) => {
                         app.is_cached = true;
+                        app.refresh_cache();
                         app.status = format!(
                             "Compiled {} bytes ({} attempts)",
                             outcome.size_bytes, outcome.compile_attempts
@@ -659,6 +718,7 @@ impl OptimusApp {
         match result.and_then(|_| std::fs::create_dir_all(&self.cache_dir)) {
             Ok(()) => {
                 self.is_cached = false;
+                self.refresh_cache();
                 self.status = "Cache cleared".into();
                 self.log(format!("Cleared {}", self.cache_dir.display()));
             }
@@ -763,6 +823,49 @@ impl OptimusApp {
                 .child(div().text_sm().child(hint.to_string()))
         };
 
+        let cache_rows: Vec<AnyElement> = self
+            .cache_entries
+            .iter()
+            .map(|entry| {
+                let id = entry.id.clone();
+                let short = id[..16.min(id.len())].to_string();
+                let schema = entry.schema.replace(['\n', '\r'], " ");
+                let snippet: String = if schema.chars().count() > 90 {
+                    format!("{}…", schema.chars().take(90).collect::<String>())
+                } else {
+                    schema
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .font_bold()
+                            .child(format!("v{}", entry.version)),
+                    )
+                    .child(
+                        div().flex_1().flex_col().child(Label::new(short)).child(
+                            div()
+                                .text_sm()
+                                .child(format!("{} · {}", entry.model, snippet)),
+                        ),
+                    )
+                    .child(
+                        Button::new(format!("delete-{id}"))
+                            .label("Delete")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.delete_cache_entry(&id, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
         div()
             .size_full()
             .flex()
@@ -838,7 +941,26 @@ impl OptimusApp {
                                     })),
                             ),
                     )
-                    .child(div().text_sm().child(format!(
+                    .child(
+                        div()
+                            .mt_3()
+                            .font_bold()
+                            .child(format!("Cached layouts ({})", self.cache_entries.len())),
+                    )
+                    .child(if self.cache_entries.is_empty() {
+                        div()
+                            .text_sm()
+                            .child("No cached layouts yet")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("cache-list")
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .children(cache_rows)
+                            .into_any_element()
+                    })
+                    .child(div().mt_2().text_sm().child(format!(
                         "Cache: {}",
                         self.cache_dir.display()
                     ))),
