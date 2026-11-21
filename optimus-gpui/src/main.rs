@@ -26,7 +26,10 @@ use optimus_core::{
     generate_ascii_grid_with_config, GridConfig, GridFormat, PdfTypeResult, TextQualityReport,
     TextSpan,
 };
-use optimus_gpui::{clamp_tokens, value_text};
+use optimus_gpui::{
+    clamp_tokens, csv_document, export_file_name, push_recent, record_cell, record_headers,
+    value_text,
+};
 use optimus_router::{calculate_layout_id, is_layout_cached, LayoutDb};
 use optimus_runtime::{parse_extracted_with_confidence, WasmHost};
 
@@ -381,6 +384,11 @@ struct OptimusApp {
     logs: Vec<String>,
     cache_entries: Vec<CacheEntryInfo>,
     batch_results: Vec<BatchEntry>,
+    recent: Vec<PathBuf>,
+    preview_page: u32,
+    preview_span: Option<usize>,
+    show_preview: bool,
+    pending_open: Option<PathBuf>,
     cache_dir: PathBuf,
     config: OptimusConfig,
     task: Option<Task<()>>,
@@ -394,6 +402,26 @@ fn provider_summary(config: &OptimusConfig) -> String {
     } else {
         "offline (heuristic + template)".into()
     }
+}
+
+fn recent_files_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("recent.json")
+}
+
+/// Loads the recent-document list, dropping entries whose file no longer exists.
+fn load_recent(cache_dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_files_path(cache_dir))
+        .ok()
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .map(|items| {
+            items
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn load_config(cache_dir: &Path) -> OptimusConfig {
@@ -479,6 +507,11 @@ impl OptimusApp {
             logs: vec!["Optimus native UI (GPUI Kit) ready".into()],
             cache_entries: Vec::new(),
             batch_results: Vec::new(),
+            recent: load_recent(&cache_dir),
+            preview_page: 1,
+            preview_span: None,
+            show_preview: true,
+            pending_open: None,
             cache_dir,
             config,
             task: None,
@@ -602,41 +635,184 @@ impl OptimusApp {
             let result = cx
                 .background_spawn(async move { ingest(path, &cache_dir, &config) })
                 .await;
-            let _ = this.update(cx, |app, cx| {
-                app.busy = false;
-                match result {
-                    Ok(outcome) => {
-                        app.status = format!(
-                            "Loaded {} spans · layout {}",
-                            outcome.spans.len(),
-                            &outcome.layout_id[..16.min(outcome.layout_id.len())]
+            let _ = this.update(cx, |app, cx| app.apply_ingest(result, cx));
+        }));
+    }
+
+    fn load_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = format!("Loading {}…", path.display());
+        self.log(format!("Opening {}", path.display()));
+        cx.notify();
+
+        let cache_dir = self.cache_dir.clone();
+        let config = self.config.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { ingest(path, &cache_dir, &config) })
+                .await;
+            let _ = this.update(cx, |app, cx| app.apply_ingest(result, cx));
+        }));
+    }
+
+    fn apply_ingest(&mut self, result: Result<IngestOutcome, String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(outcome) => {
+                self.status = format!(
+                    "Loaded {} spans · layout {}",
+                    outcome.spans.len(),
+                    &outcome.layout_id[..16.min(outcome.layout_id.len())]
+                );
+                self.log(format!("Ingested {}", outcome.path.display()));
+                if outcome.quality.has_encoding_issues {
+                    self.log(format!(
+                        "Warning: garbled text on pages {:?}",
+                        outcome.quality.pages_needing_ocr
+                    ));
+                }
+                if outcome.classification.ocr_recommended {
+                    self.log(format!(
+                        "OCR recommended ({:?}) for pages {:?}",
+                        outcome.classification.pdf_type, outcome.classification.pages_needing_ocr
+                    ));
+                }
+                let loaded = outcome.path.clone();
+                self.path = Some(outcome.path);
+                self.remember_recent(&loaded);
+                self.spans = outcome.spans;
+                self.grid = outcome.grid;
+                self.flat_graph = outcome.flat_graph;
+                self.layout_id = outcome.layout_id;
+                self.is_cached = outcome.is_cached;
+                self.classification = Some(outcome.classification);
+                self.quality = Some(outcome.quality);
+                self.record = None;
+                self.batch_results.clear();
+                self.preview_page = 1;
+                self.preview_span = None;
+            }
+            Err(error) => {
+                self.status = "Ingest failed".into();
+                self.log(format!("ERROR: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn remember_recent(&mut self, path: &Path) {
+        push_recent(&mut self.recent, path, 10);
+        let items: Vec<String> = self
+            .recent
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        if let Ok(json) = serde_json::to_string_pretty(&items) {
+            let _ = std::fs::write(recent_files_path(&self.cache_dir), json);
+        }
+    }
+
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let (csv, default_name) = if !self.batch_results.is_empty() {
+            let records: Vec<serde_json::Value> = self
+                .batch_results
+                .iter()
+                .filter_map(|entry| entry.record.clone())
+                .collect();
+            let fields = record_headers(&records);
+            let mut headers = vec![
+                "file".to_string(),
+                "status".to_string(),
+                "cached".to_string(),
+                "fields".to_string(),
+                "layout_id".to_string(),
+            ];
+            headers.extend(fields.iter().cloned());
+            let rows: Vec<Vec<String>> = self
+                .batch_results
+                .iter()
+                .map(|entry| {
+                    let mut row = vec![
+                        entry.file.clone(),
+                        if entry.success { "ok" } else { "failed" }.to_string(),
+                        entry.cached.to_string(),
+                        entry.fields.to_string(),
+                        entry.layout_id.clone(),
+                    ];
+                    for field in &fields {
+                        row.push(
+                            entry
+                                .record
+                                .as_ref()
+                                .map(|record| record_cell(record, field))
+                                .unwrap_or_default(),
                         );
-                        app.log(format!("Ingested {}", outcome.path.display()));
-                        if outcome.quality.has_encoding_issues {
-                            app.log(format!(
-                                "Warning: garbled text on pages {:?}",
-                                outcome.quality.pages_needing_ocr
-                            ));
-                        }
-                        if outcome.classification.ocr_recommended {
-                            app.log(format!(
-                                "OCR recommended ({:?}) for pages {:?}",
-                                outcome.classification.pdf_type,
-                                outcome.classification.pages_needing_ocr
-                            ));
-                        }
-                        app.path = Some(outcome.path);
-                        app.spans = outcome.spans;
-                        app.grid = outcome.grid;
-                        app.flat_graph = outcome.flat_graph;
-                        app.layout_id = outcome.layout_id;
-                        app.is_cached = outcome.is_cached;
-                        app.classification = Some(outcome.classification);
-                        app.quality = Some(outcome.quality);
-                        app.record = None;
+                    }
+                    row
+                })
+                .collect();
+            (
+                csv_document(&headers, &rows),
+                export_file_name(None, "batch"),
+            )
+        } else if let Some(record) = &self.record {
+            let fields = record_headers(std::slice::from_ref(record));
+            let row: Vec<String> = fields
+                .iter()
+                .map(|field| record_cell(record, field))
+                .collect();
+            let csv = csv_document(&fields, &[row]);
+            (csv, export_file_name(self.path.as_deref(), "results"))
+        } else {
+            self.log("Nothing to export: run Extract or Batch PDFs first");
+            cx.notify();
+            return;
+        };
+
+        let start_dir = self
+            .path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        self.status = format!("Exporting {default_name}…");
+        self.log(format!("Exporting CSV as {default_name}"));
+        cx.notify();
+
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move {
+                    let mut dialog = rfd::FileDialog::new()
+                        .add_filter("CSV", &["csv"])
+                        .set_file_name(default_name.as_str());
+                    if let Some(dir) = start_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    dialog.save_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                let _ = this.update(cx, |app, cx| {
+                    app.status = "CSV export cancelled".into();
+                    app.log("CSV export cancelled");
+                    cx.notify();
+                });
+                return;
+            };
+            let result = std::fs::write(&path, csv);
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => {
+                        app.status = format!("Exported {}", path.display());
+                        app.log(format!("Wrote {}", path.display()));
                     }
                     Err(error) => {
-                        app.status = "Ingest failed".into();
+                        app.status = "CSV export failed".into();
                         app.log(format!("ERROR: {error}"));
                     }
                 }
@@ -847,6 +1023,7 @@ impl OptimusApp {
                             serde_json::to_string(&record).unwrap_or_default()
                         ));
                         app.record = Some(record);
+                        app.batch_results.clear();
                     }
                     Err(error) => {
                         app.status = "Extraction failed".into();
@@ -1016,6 +1193,140 @@ fn log_rows(logs: &[String]) -> Vec<AnyElement> {
 }
 
 impl OptimusApp {
+    fn preview_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut pages: Vec<u32> = self.spans.iter().filter_map(|span| span.page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let current = if pages.contains(&self.preview_page) {
+            self.preview_page
+        } else {
+            pages.first().copied().unwrap_or(1)
+        };
+
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for span in self
+            .spans
+            .iter()
+            .filter(|span| span.page.unwrap_or(1) == current)
+        {
+            min_x = min_x.min(span.x0);
+            min_y = min_y.min(span.y0);
+            max_x = max_x.max(span.x1);
+            max_y = max_y.max(span.y1);
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new(format!("Layout preview · page {current}")))
+            .children(
+                pages
+                    .iter()
+                    .take(20)
+                    .map(|&page| {
+                        Button::new(format!("preview-page-{page}"))
+                            .label(page.to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preview_page = page;
+                                this.preview_span = None;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+
+        if max_x <= min_x || max_y <= min_y {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(header)
+                .child(div().text_sm().child("No spans on this page"));
+        }
+
+        const CANVAS_W: f32 = 620.0;
+        const CANVAS_H: f32 = 240.0;
+        let pad = 8.0;
+        let page_w = (max_x - min_x).max(1.0);
+        let page_h = (max_y - min_y).max(1.0);
+        let scale = ((CANVAS_W - pad * 2.0) / page_w).min((CANVAS_H - pad * 2.0) / page_h);
+        let offset_x = (CANVAS_W - page_w * scale) / 2.0;
+
+        let boxes: Vec<AnyElement> = self
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.page.unwrap_or(1) == current)
+            .map(|(index, span)| {
+                let selected = self.preview_span == Some(index);
+                let left = offset_x + (span.x0 - min_x) * scale;
+                let top = pad + (max_y - span.y1) * scale;
+                let width = ((span.x1 - span.x0) * scale).max(2.0);
+                let height = ((span.y1 - span.y0) * scale).max(2.0);
+                div()
+                    .id(format!("preview-span-{index}"))
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .h(px(height))
+                    .bg(if selected {
+                        rgba(0xf59e0b66)
+                    } else {
+                        rgba(0x3b82f633)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        rgba(0xf59e0b)
+                    } else {
+                        rgba(0x3b82f699)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_span = Some(index);
+                        this.preview_page = current;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let caption = self
+            .preview_span
+            .and_then(|index| self.spans.get(index))
+            .map(|span| {
+                format!(
+                    "\"{}\" · x {:.0}–{:.0} · y {:.0}–{:.0} · {:.1}pt",
+                    span.text, span.x0, span.x1, span.y0, span.y1, span.font_size
+                )
+            })
+            .unwrap_or_else(|| "Click a span to inspect its text and bounds".into());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(header)
+            .child(
+                div()
+                    .id("preview-canvas")
+                    .relative()
+                    .w(px(CANVAS_W))
+                    .h(px(CANVAS_H))
+                    .overflow_hidden()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xd4d4d8))
+                    .children(boxes),
+            )
+            .child(div().text_sm().child(caption))
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> Div {
         let field = |label: &str, input: &Entity<InputState>, hint: &str| {
             div()
@@ -1174,6 +1485,9 @@ impl OptimusApp {
 
 impl Render for OptimusApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.pending_open.take() {
+            self.load_document(path, cx);
+        }
         if self.settings_open {
             return self.render_settings(cx);
         }
@@ -1215,6 +1529,40 @@ impl Render for OptimusApp {
             )
         };
         let logs = log_rows(&self.logs);
+
+        let recent_rows: Vec<AnyElement> = self
+            .recent
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let path = path.clone();
+                div()
+                    .id(format!("recent-{index}"))
+                    .cursor_pointer()
+                    .py_1()
+                    .text_sm()
+                    .child(name)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.load_document(path.clone(), cx)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let recent_section: AnyElement = if recent_rows.is_empty() {
+            div().text_sm().child("No recent files").into_any_element()
+        } else {
+            div()
+                .id("recent")
+                .max_h(px(96.))
+                .overflow_y_scroll()
+                .children(recent_rows)
+                .into_any_element()
+        };
 
         let info_row = |label: &str, value: String| {
             div()
@@ -1319,6 +1667,8 @@ impl Render for OptimusApp {
                             .child(info_row("PDF type", pdf_type))
                             .child(info_row("Quality", quality))
                             .child(info_row("Format", cache.into()))
+                            .child(div().mt_2().font_bold().child("Recent files"))
+                            .child(recent_section)
                             .child(div().mt_2().font_bold().child("Extraction schema"))
                             .child(Textarea::new(&self.schema_input).h(px(190.)))
                             .child(div().mt_2().font_bold().child("Activity"))
@@ -1338,14 +1688,50 @@ impl Render for OptimusApp {
                             .flex_col()
                             .gap_1()
                             .p_4()
-                            .child(div().font_bold().child(result_title))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().font_bold().child(result_title))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("export-csv")
+                                                    .label("Export CSV")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.export_csv(cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("toggle-preview")
+                                                    .label(if self.show_preview {
+                                                        "Hide preview"
+                                                    } else {
+                                                        "Show preview"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_preview = !this.show_preview;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("results")
                                     .flex_1()
+                                    .min_h_0()
                                     .overflow_y_scroll()
                                     .children(record_rows),
-                            ),
+                            )
+                            .child(if self.show_preview {
+                                self.preview_panel(cx).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
                     ),
             )
     }
@@ -1409,6 +1795,13 @@ fn main() {
         }
     }
 
+    let startup_path = args
+        .iter()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
+
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Optimus — Document Extraction".into()),
@@ -1423,8 +1816,12 @@ fn main() {
 
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
-        open_window(options, cx, |window, cx| {
-            cx.new(|cx| OptimusApp::new(window, cx))
+        open_window(options, cx, move |window, cx| {
+            cx.new(move |cx| {
+                let mut app = OptimusApp::new(window, cx);
+                app.pending_open = startup_path;
+                app
+            })
         })
         .expect("failed to open Optimus window");
     });
