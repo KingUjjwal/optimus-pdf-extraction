@@ -11,7 +11,7 @@ Multi-crate Rust workspace + native GPUI Kit desktop app. The retired Tauri v2 +
 | `optimus-guest` | `no_std` WASM guest stdlib: `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` (15+ fns) |
 | `optimus-runtime` | Wasmtime host (Cranelift), Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-cli` | CLI (clap, 8 subcommands) |
-| `optimus-gpui` | Native desktop app (`gpui-kit 0.10`), binary `optimus`; calls core/agent/runtime in-process (no IPC). Open → Infer → Compile → Extract, schema textarea, activity log, results pane, native `rfd` file picker |
+| `optimus-gpui` | Native desktop app (`gpui-kit 0.10`), binary `optimus`; calls core/agent/runtime in-process (no IPC). Open → Infer → Compile → Extract, batch multi-PDF runs, schema textarea, settings (LLM + cache browser), activity log, results pane, native `rfd` file picker |
 | `src-tauri/` + `src/` | **Retired** Tauri/SolidJS shell — reference only, excluded from the workspace (`make dev-tauri` for legacy) |
 
 ## Key Commands
