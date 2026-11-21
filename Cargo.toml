@@ -11,7 +11,7 @@ members = [
 ]
 # Detached libFuzzer crate (nightly-only); `src-tauri` is the retired Tauri
 # shell kept for reference and is no longer part of the workspace.
-exclude = ["fuzz", "src-tauri"]
+exclude = ["fuzz", "legacy/src-tauri"]
 resolver = "2"
 
 [workspace.package]

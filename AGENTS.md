@@ -1,7 +1,7 @@
 # Optimus — Agent Guide
 
 ## Workspace
-Multi-crate Rust workspace + native GPUI Kit desktop app. The retired Tauri v2 + SolidJS shell remains in `src-tauri/` and `src/` for reference, but it is **excluded from the workspace** and no longer built or shipped.
+Multi-crate Rust workspace + native GPUI Kit desktop app. The retired Tauri v2 + SolidJS shell remains in `legacy/src-tauri/` and `legacy/src/` for reference, but it is **excluded from the workspace** and no longer built or shipped.
 
 | Crate | Purpose |
 |-------|---------|
@@ -11,19 +11,20 @@ Multi-crate Rust workspace + native GPUI Kit desktop app. The retired Tauri v2 +
 | `optimus-guest` | `no_std` WASM guest stdlib: `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` (15+ fns) |
 | `optimus-runtime` | Wasmtime host (Cranelift), Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-cli` | CLI (clap, 8 subcommands) |
-| `optimus-gpui` | Native desktop app (`gpui-kit 0.10`), binary `optimus`; calls core/agent/runtime in-process (no IPC). Open → Infer → Compile → Extract, batch multi-PDF runs, schema textarea, settings (LLM + cache browser), activity log, results pane, native `rfd` file picker |
-| `src-tauri/` + `src/` | **Retired** Tauri/SolidJS shell — reference only, excluded from the workspace (`make dev-tauri` for legacy) |
+| `optimus-gpui` | Native desktop app (`gpui-kit 0.10`), binary `optimus`; calls core/agent/runtime in-process (no IPC). Open → Infer → Compile → Extract, batch multi-PDF runs, CSV export, span-map preview, recent files, schema textarea, settings (LLM + cache browser), activity log, results pane, native `rfd` file picker |
+| `legacy/src-tauri/` + `legacy/src/` | **Retired** Tauri/SolidJS shell - reference only, excluded from the workspace (`make dev-tauri` prints an archive notice) |
 
 ## Key Commands
 ```sh
 make dev-ui              # cargo run -p optimus-gpui (native desktop app)
-make dev-tauri           # legacy: retired Tauri dev server
-make lint                # fmt-check + clippy (+ legacy tsc)
+make dev-tauri           # legacy notice: Tauri shell archived under legacy/
+make lint                # fmt-check + clippy
 make test                # cargo test --workspace (needs PDF fixtures in optimus-core/tests/fixtures/)
 make test-unit           # cargo test --workspace --lib
 make test-integration    # cargo test --workspace --test '*'
 make release             # lint → test → build --release
-make bundle              # release binary (installer packaging TBD)
+make package             # versioned portable ZIP/tarball in dist/
+make bundle              # full release gate plus dist/ archive
 make cli-extract PDF=a.pdf  # cargo run --bin optimus-cli -- extract ...
 make cli-grid PDF=a.pdf     # ASCII grid dump for debugging
 make bench               # criterion benchmarks (3 crates)
@@ -56,6 +57,8 @@ The GPUI app (`optimus-gpui/src/main.rs`) replaces the old wizard command surfac
 - **`.cargo/config.toml`**: uses cargo defaults for dev/test profiles (fast incremental builds); WASM determinism is handled at the JIT call site (see WASM compilation).
 - **`compile_extraction_logic` is async**; `compile_extraction_logic_sync` wraps it via `OnceLock<tokio::runtime::Runtime>`.
 - **`WasmHost` shared via `Arc`** across Rayon threads. Module cache is `Arc<RwLock<HashMap<String, Module>>>`.
-- **Retired Tauri commands**: live in `src-tauri/src/commands/` (not built). If revived, keep `spawn_blocking` for CPU work and path validation (`commands/validation.rs`). They are not part of CI.
-- **GPUI/CI**: `optimus-gpui` is checked on Windows in the `gpui` CI job; the Linux Rust job excludes it because GPUI needs platform graphics libraries. `cargo test --workspace` locally includes its two rendering-helper tests.
+- **Retired Tauri commands**: live in `legacy/src-tauri/src/commands/` (not built). If revived, keep `spawn_blocking` for CPU work and path validation (`commands/validation.rs`). They are not part of CI.
+- **GPUI/CI**: `optimus-gpui` is checked on Windows in the `gpui` CI job, which also builds and uploads a portable ZIP artifact; the Linux Rust job excludes it because GPUI needs platform graphics libraries. `cargo test --workspace` locally includes its library tests (`value_text`, CSV/recent/export helpers, token clamping).
+- **Packaging**: `make package` runs `scripts/package.ps1` (Windows ZIP) or `scripts/package.sh` (Unix tarball) and stages a versioned folder under `dist/` with `optimus`, `README.md`, `optimus.toml`, and `README-PORTABLE.md`. `make bundle` = `lint → test → build-release → package`.
+- **GPUI extras**: recent files persist to `{cache_dir}/recent.json`; `optimus <file.pdf>` opens a document at startup; Export CSV writes batch rows (`file,status,cached,fields,layout_id,<fields>`) or single-record rows; the layout preview is a scaled span map (no PDF rasterization).
 - **Test fixtures**: Live PDFs in `optimus-core/tests/fixtures/` (`invoice.pdf`, `report.pdf`, `form.pdf`). Integration tests reference them at runtime.

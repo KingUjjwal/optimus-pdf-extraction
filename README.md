@@ -4,7 +4,7 @@
 
 Optimus combines **R-Tree spatial indexing**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, and **agentic JIT guest code compilation (Rust → WASM)** for fast, sandboxed, accurate document extraction.
 
-Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~186 tests, 8 Rust crates, 60+ Make targets.
+Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~191 tests, 8 Rust crates, 60+ Make targets.
 
 > **Toolchain:** Rust ≥ 1.96 (wasmtime 49 MSRV), `wasm32-unknown-unknown` target. See `rust-toolchain.toml`.
 
@@ -43,8 +43,8 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 | `optimus-runtime` | High-Throughput Execution | Wasmtime sandbox (Cranelift), zero-copy FFI, pre-compilation module cache, Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-guest` | Guest Stdlib | `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` — all `no_std` compatible (15+ fns) |
 | `optimus-cli` | CLI Interface | 8 subcommands (extract, batch, cache, grid, ingest, status, benchmark, watch), `--format json|arrow` |
-| `optimus-gpui` | Native Desktop App | GPUI Kit UI, in-process ingest/schema/compile/extract, rfd file picker, activity log, schema editor, results table |
-| `src-tauri/` + `src/` | Retired Tauri/SolidJS shell | Kept for reference only; excluded from the workspace and the default build |
+| `optimus-gpui` | Native Desktop App | GPUI Kit UI, in-process ingest/schema/compile/extract, batch runs, CSV export, span-map preview, recent files, LLM/cache settings, rfd file picker |
+| `legacy/src-tauri/` + `legacy/src/` | Retired Tauri/SolidJS shell | Kept for reference only; excluded from the workspace and the default build |
 
 ---
 
@@ -98,10 +98,13 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - Activity log, provider/model status, PDF type, OCR/quality warnings
 - Results pane for scalar fields, `_confidence` levels, and transaction/line-item rows
 - **Batch PDFs** multi-file pipeline with per-file success, layout, field count and cached status
+- **Export CSV** for single-document and batch results, written next to the source by default
+- **Layout preview** maps span boxes per page with page selection and click-to-inspect bounds
+- **Recent files** persist to `{cache_dir}/recent.json` and reopen with one click
 - **Settings** screen for API key/base URL/model/token budget, saved to `{cache_dir}/config.json`
 - Cache directory under the OS data dir; `optimus.toml` and env overrides still apply
-- `optimus --self-test <pdf>` runs the full in-process pipeline headlessly
-- Legacy Tauri/SolidJS shell is retired (`src-tauri/`, `src/`) and excluded from the workspace
+- `optimus <file.pdf>` opens a document directly; `optimus --self-test <pdf>` runs the pipeline headlessly
+- Legacy Tauri/SolidJS shell is retired (`legacy/src-tauri/`, `legacy/src/`) and excluded from the workspace
 
 ---
 
@@ -117,13 +120,13 @@ rustup target add wasm32-unknown-unknown
 make dev                # Native GPUI desktop app (cargo run -p optimus-gpui)
 make build              # Build entire workspace (debug)
 make check              # Cargo check (includes the native app)
-make test               # All tests (~186)
+make test               # All tests (~191)
 make test-all           # Full CI gate: lint + tests
 ```
 
-The retired Tauri/SolidJS shell is still available for reference via
-`make dev-tauri` / `make dev-frontend`, but it is excluded from the workspace and
-no longer part of the release build.
+The retired Tauri/SolidJS shell is archived under `legacy/src-tauri/` and
+`legacy/src/`, excluded from the workspace and no longer part of the release
+build. `make dev-tauri` / `make dev-frontend` now only print an archive notice.
 
 ### CLI
 ```bash
@@ -142,12 +145,13 @@ make cli-cache-clear
 ```bash
 make build-release      # Optimized build
 make release            # Lint → test → build --release
-make bundle             # Native release binary (installer packaging TBD)
+make package            # Versioned ZIP/tarball in dist/ (portable build)
+make bundle             # Full release gate plus dist/ archive
 ```
 
 ### Lint & Format
 ```bash
-make lint               # clippy + fmt check + tsc
+make lint               # clippy + fmt check (frontend archived)
 make fmt                # Auto-format Rust code
 make clippy             # Clippy warnings-as-errors
 ```
@@ -319,7 +323,7 @@ Optimus/
 ├── Cargo.toml                 # Workspace root (native GPUI app)
 ├── optimus-gpui/              # Native desktop app (GPUI Kit, binary `optimus`)
 │   └── src/main.rs            # In-process ingest/schema/compile/extract UI
-├── src-tauri/ + src/          # Retired Tauri/SolidJS shell (not in workspace)
+├── legacy/src-tauri/ + legacy/src/  # Retired Tauri/SolidJS shell (not in workspace)
 │
 ├── optimus-core/              # Crate: Ingestion & Spatial Mapping
 │   ├── src/lib.rs             # TextSpan, SpatialGraph, GridConfig, ExtractionError
@@ -349,8 +353,8 @@ Optimus/
 │   ├── src/main.rs            # 8 subcommands (clap)
 │   └── src/commands.rs        # extract, batch, cache, grid, ingest, etc.
 │
-├── src-tauri/ + src/          # Retired Tauri/SolidJS shell (reference only)
-│                              # Excluded from the workspace; see `make dev-tauri`
+├── legacy/src-tauri/ + legacy/src/  # Retired Tauri/SolidJS shell (reference only)
+│                              # Excluded from the workspace; targets print an archive notice
 │
 
 └── graphify-out/              # Knowledge graph outputs

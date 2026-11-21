@@ -53,6 +53,7 @@ RST  := $(ESC)[0m
 	bench bench-all bench-core bench-router bench-runtime \
 	clean clean-all clean-cache clean-target clean-frontend \
 	clean-graphify clean-dist \
+	package dist \
 	lint lint-rust lint-frontend fmt fmt-check \
 	audit outdated \
 	size stats \
@@ -111,13 +112,13 @@ build: ## Build entire workspace (debug)
 	$(CARGO) build --workspace
 
 # The native GPUI desktop app is the shipped UI. The retired Tauri shell lives
-# in src-tauri/ (excluded from the workspace) and is not built here.
+# in legacy/src-tauri/ (excluded from the workspace) and is not built here.
 build-release: ## Build entire workspace (release, optimized; native GPUI app)
 	$(CARGO) build --workspace --release
 	@echo "$(GRN)*$(RST) Release binaries ready (native app: target/release/optimus.exe)"
 
-build-frontend: ## Build frontend bundle only
-	$(BUN) run build
+build-frontend: ## Legacy: the SolidJS frontend is archived under legacy/
+	@echo "The SolidJS frontend is archived under legacy/ and is no longer built."
 
 build-cli: ## Build CLI binary only
 	$(CARGO) build --bin optimus-cli $(RELEASE_FLAG)
@@ -133,8 +134,8 @@ check-rust: ## Cargo check all crates
 # Use bunx (the project's package manager), not npx: on a clean machine npx may
 # resolve to the unrelated npm `tsc` stub and fail with
 # "This is not the tsc command you are looking for". Mirrors CI.
-check-frontend: ## TypeScript type check
-	$(BUN)x tsc --noEmit
+check-frontend: ## Legacy: the SolidJS frontend is archived under legacy/
+	@echo "Skipping TypeScript check: the SolidJS frontend is archived under legacy/."
 
 check-all: clippy check-frontend ## Thorough check: clippy + tsc
 
@@ -184,11 +185,11 @@ dev: dev-ui ## Start the native GPUI desktop app
 dev-ui: ## Run the native GPUI desktop app (cargo run)
 	$(CARGO) run -p optimus-gpui
 
-dev-tauri: ## Legacy: start the retired Tauri dev server
-	$(BUN) run tauri dev
+dev-tauri: ## Legacy: the Tauri shell is archived under legacy/
+	@echo "The Tauri shell is archived under legacy/src-tauri/ and is no longer runnable."
 
-dev-frontend: ## Legacy: start the retired Vite frontend only
-	$(BUN) run dev
+dev-frontend: ## Legacy: the SolidJS frontend is archived under legacy/
+	@echo "The SolidJS frontend is archived under legacy/src/ and is no longer runnable."
 
 design: ## Serve the GUI design sandbox with live reload (design/)
 	$(BUN) tools/design-dev.ts
@@ -257,7 +258,7 @@ bench-all: bench ## Full benchmark suite (criterion + CLI benchmark)
 # GRAPHIFY (Knowledge Graph)
 # -------------------------------------------------------------------
 graphify: guard-PYTHON ## Full graph rebuild: re-extract code + recluster
-	$(PYTHON) -m graphify extract --source . --output $(GRAPHIFY_DIR)/graph.json --include "optimus-*/src/**/*.rs,src-tauri/src/**/*.rs,src/**/*.{ts,tsx}"
+	$(PYTHON) -m graphify extract --source . --output $(GRAPHIFY_DIR)/graph.json --include "optimus-*/src/**/*.rs,legacy/src-tauri/src/**/*.rs,legacy/src/**/*.{ts,tsx}"
 
 graphify-full: guard-PYTHON ## Full graph rebuild (clears cache first)
 	rm -rf $(GRAPHIFY_DIR)/cache
@@ -290,7 +291,7 @@ clean-cache: ## Clean layout cache only
 clean-frontend: ## Clean frontend build artifacts
 	rm -rf dist/ node_modules/.vite
 
-clean-dist: ## Clean dist/ output
+clean-dist: ## Clean packaged distributions (and legacy frontend output)
 	rm -rf dist/
 
 clean-graphify: ## Clean graphify outputs
@@ -321,9 +322,9 @@ size: ## Show binary sizes
 stats: ## Project statistics
 	@echo "=== Optimus Stats ==="
 	@echo "Rust LOC:"
-	@rg -l '\.rs$$' optimus-core/src optimus-router/src optimus-agent/src optimus-runtime/src optimus-guest/src optimus-cli/src src-tauri/src 2>/dev/null | xargs wc -l 2>/dev/null | tail -1 || echo "(install ripgrep for LOC stats)"
+	@rg -l '\.rs$$' optimus-core/src optimus-router/src optimus-agent/src optimus-runtime/src optimus-guest/src optimus-cli/src optimus-gpui/src legacy/src-tauri/src 2>/dev/null | xargs wc -l 2>/dev/null | tail -1 || echo "(install ripgrep for LOC stats)"
 	@echo "TS/TSX LOC:"
-	@rg -l '\.(ts|tsx)$$' src/ 2>/dev/null | xargs wc -l 2>/dev/null | tail -1 || echo "(install ripgrep for LOC stats)"
+	@rg -l '\.(ts|tsx)$$' legacy/src/ 2>/dev/null | xargs wc -l 2>/dev/null | tail -1 || echo "(install ripgrep for LOC stats)"
 	@echo "Target size:"
 	@du -sh target/ 2>/dev/null || dir /s target 2>nul | findstr "File(s)" || echo "(N/A)"
 	@echo "Cache size:"
@@ -336,23 +337,29 @@ watch-rust: ## Watch Rust files and rebuild on change
 	@command -v cargo-watch >/dev/null 2>&1 || { echo "Install: cargo install cargo-watch"; exit 1; }
 	cargo watch -x check -x clippy
 
-watch-frontend: ## Watch frontend files and rebuild on change
-	$(BUN) run dev
+watch-frontend: ## Legacy: the SolidJS frontend is archived under legacy/
+	@echo "The SolidJS frontend is archived under legacy/src/ and is no longer watched."
 
 # -------------------------------------------------------------------
 # CAPABILITIES (Tauri permissions)
 # -------------------------------------------------------------------
-capabilities: ## Show current Tauri capabilities
-	@cat src-tauri/capabilities/default.json
+capabilities: ## Show the archived Tauri capabilities
+	@cat legacy/src-tauri/capabilities/default.json
 
 # -------------------------------------------------------------------
 # PRODUCTION BUILD
 # -------------------------------------------------------------------
-dist: build-frontend ## Build production frontend bundle
-	@echo "$(GRN)*$(RST) Frontend dist/ ready"
+dist: package ## Alias for package (distribution archives in dist/)
 
 release: lint test build-release ## Full release gate: lint -> test -> build release
 	@echo "$(GRN)*$(RST) Release build ready"
 
-bundle: release ## Build the native release binary (installer TBD)
-	@echo "$(GRN)*$(RST) Native binary: target/release/optimus.exe"
+bundle: release package ## Full release gate plus a portable distribution
+	@echo "$(GRN)*$(RST) Distribution archives are in dist/"
+
+package: build-release ## Package the native app for the current platform (dist/)
+ifeq ($(OS),Windows_NT)
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
+else
+	sh scripts/package.sh
+endif
