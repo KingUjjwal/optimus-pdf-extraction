@@ -17,20 +17,25 @@ pub use codegen::{
     generate_guest_rust_code, generate_guest_rust_code_offline, parse_schema_fields, SchemaField,
 };
 pub use compiler::{
-    compile_extraction_logic_sync, compile_extraction_logic_sync_with_config,
-    compile_extraction_logic_sync_with_flat_graph,
-    compile_extraction_logic_sync_with_flat_graph_and_config, LayoutManifest, CACHE_VERSION,
+    compile_extraction_logic_detailed, compile_extraction_logic_sync,
+    compile_extraction_logic_sync_with_config, compile_extraction_logic_sync_with_flat_graph,
+    compile_extraction_logic_sync_with_flat_graph_and_config, load_compile_attempts,
+    CompilationFailure, CompilationResult, CompileAttemptLog, CompileProgressEvent, LayoutManifest,
+    CACHE_VERSION,
 };
 pub use config::{
     CacheConfig, CompilationConfig, CoreConfig, CostTracker, LlmConfig, OptimusConfig,
     RuntimeConfig, TokenUsage,
 };
 pub use features::DocumentFeatures;
-pub use llm::{create_provider, ChatProvider, LlmProvider};
+pub use llm::{create_provider, test_llm_connection, ChatProvider, LlmConnectionTest, LlmProvider};
 pub use observability::{
     record_llm_call, LlmAggregateStats, LlmCallHistory, LlmCallRecord, LlmCallType, LlmErrorKind,
 };
-pub use schema::discover_schema_llm;
+pub use schema::{
+    discover_schema_llm, discover_schema_llm_with_config, discover_schema_llm_with_options,
+    SchemaDiscoveryOptions,
+};
 pub use schema::{infer_schema, infer_schema_with_features};
 pub use table_columns::{detect_table_columns, TableColumn};
 pub use table_kv::{detect_key_value_pairs, is_toc_entry, KvField};

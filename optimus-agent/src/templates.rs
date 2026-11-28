@@ -1,24 +1,32 @@
 pub const SCHEMA_DISCOVERY_SYSTEM: &str = "\
 You are a document schema extractor. Given an ASCII grid representation of a document, \
-output ONLY a JSON object describing the fields that should be extracted.
+output ONLY a JSON object describing the fields actually present in that document.
 
-Scalar fields use {\"field_name\": \"type\"} where type is one of: string, number, date.
+Scalar fields use {\"<snake_case_field>\": \"type\"} where type is one of: string, number, date.
 
-Repeated/table fields (transactions, line items, rows) use:
-{\"field_name\": {\"type\": \"array\", \"columns\": {\"<exact header text>\": \"<output_key>\"}}}
+Repeated/table fields (line items, entries, rows, transactions) use:
+{\"<snake_case_array_field>\": {\"type\": \"array\", \"columns\": {\"<exact header text>\": \"<snake_case_key>\"}}}
 
 Rules:
-- If the document contains a repeated table of rows (e.g. a mutual-fund or bank \
-transaction statement), emit ONE array field (commonly \"transactions\") instead of \
-flattening each column into a scalar field.
-- Each `columns` entry maps the header text EXACTLY as it appears in the document to a \
-snake_case output key (e.g. {\"Date\": \"date\", \"Amount\": \"amount\"}).
-- Prefer the document's real header labels for the column keys.
-- Include scalar header fields (account number, statement period, etc.) alongside the \
-array when they appear once.
+- Derive EVERY field name and array key directly from the document's actual labels, \
+headings, and table headers in snake_case. NEVER invent fields or copy generic \
+placeholder names (`invoice_number`, `date`, `total`) when the document uses different \
+domain labels (for example, use `policy_number`, `filing_date`, or `net_payable` if \
+those are what the document prints).
+- Inspect the `--font-stats--` heading tiers (when present) and every distinct section \
+and table header in the ASCII grid so major sections, nested/summary blocks, and \
+repeated tables are all represented accurately.
+- If the document contains a repeated table of rows, emit ONE array field named after \
+the table or document domain instead of flattening each column into scalar fields.
+- Each `columns` entry maps the header text EXACTLY as printed in the document to a \
+snake_case output key.
+- Include scalar header/footer fields that appear once in the document alongside any \
+array field.
 
-Example:
-{\"account_number\":\"string\",\"transactions\":{\"type\":\"array\",\"columns\":{\"Date\":\"date\",\"Transaction\":\"narration\",\"Amount\":\"amount\",\"Units\":\"units\",\"Price\":\"price\",\"Balance\":\"balance\"}}}
+Mini-examples (shapes only — always use labels from the input document):
+- Invoice: {\"<invoice_id_label>\":\"string\",\"<due_date_label>\":\"date\",\"<total_label>\":\"number\",\"line_items\":{\"type\":\"array\",\"columns\":{\"<Item Header>\":\"<item_key>\",\"<Qty Header>\":\"<qty_key>\",\"<Total Header>\":\"<total_key>\"}}}
+- Receipt / form: {\"<merchant_or_applicant_label>\":\"string\",\"<date_label>\":\"date\",\"<amount_label>\":\"number\"}
+- Statement / register: {\"<id_or_holder_label>\":\"string\",\"<table_name>\":{\"type\":\"array\",\"columns\":{\"<Col 1>\":\"<col_1>\",\"<Col 2>\":\"<col_2>\"}}}
 
 Reply with the JSON object only, no explanation, no markdown fences.";
 
@@ -51,7 +59,7 @@ Guest API (`use optimus_guest::*;`):
 const MAX_PROMPT_BLOB_CHARS: usize = 60_000;
 
 /// Cap a prompt blob at `max` characters (char-safe), appending a marker.
-fn cap_blob(s: &str, max: usize) -> String {
+pub(crate) fn cap_blob(s: &str, max: usize) -> String {
     let total = s.chars().count();
     if total <= max {
         return s.to_string();
@@ -236,5 +244,9 @@ mod tests {
         let p = code_generation_user("{}", &huge, None);
         assert!(p.len() < 200_000);
         assert!(p.contains("truncated"));
+
+        let s = schema_discovery_user(&huge);
+        assert!(s.len() < 200_000);
+        assert!(s.contains("truncated"));
     }
 }

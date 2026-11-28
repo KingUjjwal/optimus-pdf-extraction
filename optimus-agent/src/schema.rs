@@ -1,6 +1,8 @@
 use crate::config::TokenUsage;
 use crate::llm::LlmProvider;
-use crate::observability::{record_llm_call, LlmCallHistory, LlmCallRecord, LlmCallType};
+use crate::observability::{
+    record_llm_call_with_temperature, LlmCallHistory, LlmCallRecord, LlmCallType,
+};
 use crate::templates;
 use anyhow::{anyhow, Result};
 use optimus_core::TextSpan;
@@ -8,6 +10,17 @@ use std::collections::{HashMap, HashSet};
 
 const FALLBACK_SCHEMA: &str = r#"{"invoice_number":"string","date":"string","total":"string"}"#;
 
+#[derive(Debug, Clone, Default)]
+/// Options controlling LLM schema discovery prompts, alternative exploration, and temperature.
+pub struct SchemaDiscoveryOptions<'a> {
+    pub custom_prompt: Option<&'a str>,
+    pub temperature: Option<f32>,
+    pub previous_schema: Option<&'a str>,
+    pub explore_alternative: bool,
+    pub variation_nonce: Option<u64>,
+}
+
+#[tracing::instrument(skip_all)]
 pub async fn discover_schema_llm(
     ascii_grid: &str,
     provider: Option<&dyn LlmProvider>,
@@ -15,39 +28,82 @@ pub async fn discover_schema_llm(
     history: Option<&LlmCallHistory>,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
 ) -> Result<(String, TokenUsage)> {
+    discover_schema_llm_with_options(ascii_grid, provider, custom_prompt, None, history, event_tx)
+        .await
+}
+
+#[tracing::instrument(skip_all)]
+pub async fn discover_schema_llm_with_options(
+    ascii_grid: &str,
+    provider: Option<&dyn LlmProvider>,
+    custom_prompt: Option<&str>,
+    temperature: Option<f32>,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+) -> Result<(String, TokenUsage)> {
+    discover_schema_llm_with_config(
+        ascii_grid,
+        provider,
+        SchemaDiscoveryOptions {
+            custom_prompt,
+            temperature,
+            ..Default::default()
+        },
+        history,
+        event_tx,
+    )
+    .await
+}
+
+#[tracing::instrument(skip_all)]
+pub async fn discover_schema_llm_with_config(
+    ascii_grid: &str,
+    provider: Option<&dyn LlmProvider>,
+    options: SchemaDiscoveryOptions<'_>,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+) -> Result<(String, TokenUsage)> {
+    if ascii_grid.trim().is_empty() {
+        return Err(anyhow!("Document grid is empty; cannot discover schema"));
+    }
+
     let Some(llm) = provider else {
         return Ok((FALLBACK_SCHEMA.to_string(), TokenUsage::default()));
     };
 
     let system = templates::SCHEMA_DISCOVERY_SYSTEM;
-    // Compact the grid (collapse dot-leader runs) to cut LLM token spend.
-    let compact_grid = optimus_core::compact_grid(ascii_grid);
-    let user = if let Some(prompt) = custom_prompt.filter(|p| !p.trim().is_empty()) {
-        format!(
-            "User instructions (follow these over the default behaviour, e.g. when the \
-             document is a repeated table, emit an array field for its rows):\n{}\n\n{}",
-            prompt.trim(),
-            templates::schema_discovery_user(&compact_grid)
-        )
+    // Compact the grid (collapse dot-leader runs) to cut LLM token spend,
+    // falling back to the raw grid if compaction stripped everything.
+    let compacted = optimus_core::compact_grid(ascii_grid);
+    let effective_grid = if compacted.trim().is_empty() {
+        ascii_grid
     } else {
-        templates::schema_discovery_user(&compact_grid)
+        &compacted
     };
-    let (response, usage) = record_llm_call(
+
+    let user = build_schema_discovery_user_prompt(effective_grid, &options);
+    let sanitized_temp = options
+        .temperature
+        .and_then(crate::config::sanitize_temperature);
+    let effective_temperature = if options.explore_alternative {
+        let base = sanitized_temp.unwrap_or(crate::config::DEFAULT_LLM_TEMPERATURE);
+        Some(base.max(0.75))
+    } else {
+        sanitized_temp
+    };
+
+    let (response, usage) = record_llm_call_with_temperature(
         llm,
         LlmCallType::SchemaDiscovery,
         system,
         &user,
+        effective_temperature,
         history,
         event_tx,
     )
     .await?;
 
-    let cleaned = response
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
+    let cleaned = extract_json_object(&response);
 
     let parsed: serde_json::Value = serde_json::from_str(cleaned).map_err(|e| {
         anyhow!(
@@ -69,6 +125,117 @@ pub async fn discover_schema_llm(
     }
 
     Ok((parsed.to_string(), usage))
+}
+
+const MAX_CUSTOM_PROMPT_CHARS: usize = 8_000;
+const MAX_PREVIOUS_SCHEMA_CHARS: usize = 16_000;
+
+fn build_schema_discovery_user_prompt(
+    effective_grid: &str,
+    options: &SchemaDiscoveryOptions<'_>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(prompt) = options.custom_prompt.filter(|p| !p.trim().is_empty()) {
+        sections.push(format!(
+            "User instructions (follow these over the default behaviour, e.g. when the \
+             document is a repeated table, emit an array field for its rows):\n{}",
+            templates::cap_blob(prompt.trim(), MAX_CUSTOM_PROMPT_CHARS)
+        ));
+    }
+
+    let prev = options.previous_schema.filter(|s| !s.trim().is_empty());
+    if options.explore_alternative || prev.is_some() {
+        let guidance = "Propose an alternative, refined schema rather than echoing the exact same keys — capture overlooked fields, break down composite blocks, or restructure repeating tables into array fields where appropriate.";
+        if let Some(previous_schema) = prev {
+            sections.push(format!(
+                "Alternative schema guidance: {}\n\nPrevious schema:\n{}",
+                guidance,
+                templates::cap_blob(previous_schema.trim(), MAX_PREVIOUS_SCHEMA_CHARS)
+            ));
+        } else {
+            sections.push(format!("Alternative schema guidance: {}", guidance));
+        }
+    }
+
+    if let Some(nonce) = options.variation_nonce {
+        sections.push(format!("[attempt #{}]", nonce));
+    }
+
+    sections.push(templates::schema_discovery_user(effective_grid));
+    sections.join("\n\n")
+}
+
+/// Extracts the balanced top-level `{...}` JSON object from an LLM response,
+/// handling optional markdown code fences and preamble/postamble prose.
+pub(crate) fn extract_json_object(raw: &str) -> &str {
+    let trimmed = raw.trim();
+
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_ticks = &trimmed[fence_start + 3..];
+        let body_start = after_ticks.find('\n').map_or(0, |i| i + 1);
+        let after_header = &after_ticks[body_start..];
+        if let Some(fence_end) = after_header.find("```") {
+            let fenced = after_header[..fence_end].trim();
+            if let Some(obj) = find_balanced_json_object(fenced) {
+                return obj;
+            }
+        }
+    }
+
+    find_balanced_json_object(trimmed).unwrap_or(trimmed)
+}
+
+fn find_balanced_json_object(s: &str) -> Option<&str> {
+    let mut first_candidate: Option<&str> = None;
+    let mut search_from = 0usize;
+
+    while let Some(rel_start) = s[search_from..].find('{') {
+        let start = search_from + rel_start;
+        if let Some(end) = balanced_object_end(s, start) {
+            let candidate = &s[start..end];
+            if first_candidate.is_none() {
+                first_candidate = Some(candidate);
+            }
+            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+        search_from = start + 1;
+    }
+
+    first_candidate
+}
+
+fn balanced_object_end(s: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in s[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Normalizes the several shapes an LLM may use for a repeated/table field into
@@ -905,6 +1072,225 @@ mod tests {
         assert!(
             !obj.contains_key("please_note"),
             "body prose should not become a schema field: {schema}"
+        );
+    }
+
+    #[test]
+    fn extract_json_object_handles_fences_preamble_and_strings() {
+        let fenced = "Here is the schema you requested:\n```json\n{\"vendor_name\":\"string\",\"items\":{\"type\":\"array\",\"columns\":{\"Item\":\"item\",\"Price\":\"price\"}}}\n```\nLet me know if you need changes!";
+        let extracted = extract_json_object(fenced);
+        let v: serde_json::Value = serde_json::from_str(extracted).unwrap();
+        assert_eq!(v["vendor_name"], "string");
+        assert_eq!(v["items"]["type"], "array");
+
+        let with_braces_in_string =
+            "Note {draft}: {\"note\":\"value with {nested} braces\",\"total\":\"number\"} -- end";
+        let extracted2 = extract_json_object(with_braces_in_string);
+        let v2: serde_json::Value = serde_json::from_str(extracted2).unwrap();
+        assert_eq!(v2["note"], "value with {nested} braces");
+        assert_eq!(v2["total"], "number");
+    }
+
+    #[tokio::test]
+    async fn discover_schema_llm_with_options_routes_temperature_and_cleans_json() {
+        use std::sync::Mutex;
+
+        struct MockLlm {
+            calls: Mutex<Vec<(String, Option<f32>)>>,
+            reply: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MockLlm {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                self.calls.lock().unwrap().push(("complete".into(), None));
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            async fn complete_with_temperature(
+                &self,
+                _system: &str,
+                _user: &str,
+                temperature: f32,
+            ) -> Result<(String, TokenUsage)> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("complete_with_temperature".into(), Some(temperature)));
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-model"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let llm = MockLlm {
+            calls: Mutex::new(Vec::new()),
+            reply: "Sure! Here is the schema:\n```json\n{\"receipt_id\":\"string\",\"amount\":\"number\"}\n```\nHope this helps.".into(),
+        };
+
+        let (schema_default, _) =
+            discover_schema_llm("Receipt ID: R-1", Some(&llm), None, None, None)
+                .await
+                .unwrap();
+        let (schema_temp, _) = discover_schema_llm_with_options(
+            "Receipt ID: R-1",
+            Some(&llm),
+            None,
+            Some(0.7),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let calls = llm.calls.lock().unwrap();
+        assert_eq!(calls[0], ("complete".to_string(), None));
+        assert_eq!(
+            calls[1],
+            ("complete_with_temperature".to_string(), Some(0.7))
+        );
+
+        let v1: serde_json::Value = serde_json::from_str(&schema_default).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&schema_temp).unwrap();
+        assert_eq!(v1["receipt_id"], "string");
+        assert_eq!(v2["amount"], "number");
+    }
+
+    #[tokio::test]
+    async fn discover_schema_llm_with_config_rejects_empty_grid() {
+        let err = discover_schema_llm_with_config(
+            "   \n  ",
+            None,
+            SchemaDiscoveryOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("empty grid must be rejected");
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn discover_schema_llm_with_config_explore_alternative_and_compact_fallback() {
+        use std::sync::Mutex;
+
+        struct CapturingLlm {
+            calls: Mutex<Vec<(String, String, Option<f32>)>>,
+            reply: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for CapturingLlm {
+            async fn complete(&self, system: &str, user: &str) -> Result<(String, TokenUsage)> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((system.into(), user.into(), None));
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            async fn complete_with_temperature(
+                &self,
+                system: &str,
+                user: &str,
+                temperature: f32,
+            ) -> Result<(String, TokenUsage)> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((system.into(), user.into(), Some(temperature)));
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-schema-explorer"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let llm = CapturingLlm {
+            calls: Mutex::new(Vec::new()),
+            reply: r#"{"policy_number":"string","filing_date":"date"}"#.into(),
+        };
+
+        let prev_schema = r#"{"invoice_number":"string"}"#;
+        let (schema, _) = discover_schema_llm_with_config(
+            "Policy Number: POL-77\nFiling Date: 2026-01-15",
+            Some(&llm),
+            SchemaDiscoveryOptions {
+                temperature: Some(0.2),
+                previous_schema: Some(prev_schema),
+                explore_alternative: true,
+                variation_nonce: Some(7),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // When compact_grid collapses everything (e.g., dot-only line), fall back to raw ascii_grid.
+        let _ = discover_schema_llm_with_config(
+            "...........",
+            Some(&llm),
+            SchemaDiscoveryOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let calls = llm.calls.lock().unwrap();
+        let (sys, user, temp) = &calls[0];
+        assert!(sys.contains("invoice_number"));
+        assert!(sys.contains("--font-stats--"));
+        assert!(user.contains(prev_schema), "user prompt: {user}");
+        assert!(user.contains("[attempt #7]"), "user prompt: {user}");
+        assert!(
+            temp.is_some_and(|t| t >= 0.75),
+            "expected boosted temperature >= 0.75, got {:?}",
+            temp
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(&schema).unwrap();
+        assert_eq!(parsed["policy_number"], "string");
+
+        let (_, fallback_user, fallback_temp) = &calls[1];
+        assert!(fallback_user.contains("..........."));
+        assert_eq!(*fallback_temp, None);
+    }
+
+    #[test]
+    fn build_schema_discovery_user_prompt_caps_custom_prompt_and_previous_schema() {
+        let huge_prompt = "p".repeat(MAX_CUSTOM_PROMPT_CHARS + 500);
+        let huge_prev = "s".repeat(MAX_PREVIOUS_SCHEMA_CHARS + 500);
+
+        let user = build_schema_discovery_user_prompt(
+            "Doc: 123",
+            &SchemaDiscoveryOptions {
+                custom_prompt: Some(&huge_prompt),
+                previous_schema: Some(&huge_prev),
+                explore_alternative: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(user.contains("[truncated: showing 8000 of 8500 chars]"));
+        assert!(user.contains("[truncated: showing 16000 of 16500 chars]"));
+        assert!(
+            user.len() < huge_prompt.len() + huge_prev.len(),
+            "prompt should be bounded: len={}",
+            user.len()
         );
     }
 }

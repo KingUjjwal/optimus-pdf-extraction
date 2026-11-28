@@ -23,11 +23,25 @@ fn retry_backoff(attempt: u32) -> Duration {
     Duration::from_millis(base - jitter + offset)
 }
 
-/// Dependency-free splitmix64 — enough entropy to decorrelate retry jitter.
+/// Dependency-free splitmix64 seeded from runtime entropy — decorrelates retry
+/// jitter and produces unique per-run OpenCode session IDs.
 fn pseudo_random() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    let mut x = STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    use std::sync::OnceLock;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static STATE: OnceLock<AtomicU64> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ ((d.as_nanos() >> 64) as u64))
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let seed = nanos ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x9E37_79B9_7F4A_7C15;
+        AtomicU64::new(seed)
+    });
+
+    let mut x = state.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
@@ -75,7 +89,37 @@ struct ChatChoice {
 
 #[derive(Debug, Deserialize)]
 struct ChatChoiceMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+}
+
+fn extract_chat_content(choice: ChatChoice) -> Result<String> {
+    let has_reasoning = choice
+        .message
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || choice
+            .message
+            .reasoning
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let content = choice.message.content.unwrap_or_default();
+    if content.trim().is_empty() {
+        // Reasoning models can spend the whole output budget on hidden
+        // reasoning and return an empty or null `content`; silently compiling
+        // the empty string wasted a full compile loop in testing.
+        return Err(anyhow::anyhow!(
+            "LLM returned empty content (finish_reason={:?}, has_reasoning={}); increase max_tokens or lower reasoning effort",
+            choice.finish_reason,
+            has_reasoning
+        ));
+    }
+    Ok(content)
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +163,14 @@ struct AnthropicUsage {
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, system: &str, user: &str) -> Result<(String, TokenUsage)>;
+    async fn complete_with_temperature(
+        &self,
+        system: &str,
+        user: &str,
+        _temperature: f32,
+    ) -> Result<(String, TokenUsage)> {
+        self.complete(system, user).await
+    }
     fn model_name(&self) -> &str;
     fn cost_config(&self) -> (f64, f64);
 }
@@ -128,6 +180,7 @@ struct ProviderBase {
     base_url: String,
     model: String,
     max_tokens: u32,
+    temperature: f32,
     client: reqwest::Client,
     input_cost_per_1m: f64,
     output_cost_per_1m: f64,
@@ -135,10 +188,11 @@ struct ProviderBase {
     extra_headers: Vec<(String, String)>,
 }
 
-/// OpenCode Go requires a stable per-conversation `x-opencode-session` header;
-/// requests without it are rejected with `MissingSessionID`. Allow an explicit
-/// env value, otherwise derive a stable-per-process id for opencode.ai
-/// endpoints. Other providers get no extra header.
+/// OpenCode Go requires an `x-opencode-session` header; requests without it
+/// are rejected with `MissingSessionID`. Allow an explicit
+/// `OPTIMUS_LLM_SESSION_ID` env override; otherwise derive a unique
+/// per-provider-instance session ID for `opencode.ai` endpoints. Other
+/// providers get no extra header.
 fn session_id_for(base_url: &str) -> Option<String> {
     if let Ok(id) = std::env::var("OPTIMUS_LLM_SESSION_ID") {
         let id = id.trim();
@@ -170,16 +224,23 @@ impl ProviderBase {
         if let Some(session) = session_id_for(&base_url) {
             extra_headers.push(("x-opencode-session".to_string(), session));
         }
+        let temperature = crate::config::sanitize_temperature(config.temperature)
+            .unwrap_or(crate::config::DEFAULT_LLM_TEMPERATURE);
         Self {
             api_key: config.api_key.clone().unwrap_or_default(),
             base_url,
             model: config.model.clone(),
             max_tokens: config.max_tokens_per_call,
+            temperature,
             client,
             input_cost_per_1m: config.input_cost_per_1m,
             output_cost_per_1m: config.output_cost_per_1m,
             extra_headers,
         }
+    }
+
+    fn resolve_temperature(&self, temperature: f32) -> f32 {
+        crate::config::sanitize_temperature(temperature).unwrap_or(self.temperature)
     }
 
     /// Sends a request built by `make`, retrying transient failures (429/5xx,
@@ -283,13 +344,26 @@ impl ChatProvider {
 impl LlmProvider for ChatProvider {
     #[tracing::instrument(skip(self, system, user), fields(model = %self.base.model))]
     async fn complete(&self, system: &str, user: &str) -> Result<(String, TokenUsage)> {
+        self.complete_with_temperature(system, user, self.base.temperature)
+            .await
+    }
+
+    #[tracing::instrument(skip(self, system, user), fields(model = %self.base.model, temperature = %temperature))]
+    async fn complete_with_temperature(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+    ) -> Result<(String, TokenUsage)> {
+        let temperature = self.base.resolve_temperature(temperature);
         let endpoint = format!("{}/chat/completions", self.base.base_url);
         tracing::info!(
-            "LLM request → {} | system={} chars | user={} chars | max_tokens={}",
+            "LLM request → {} | system={} chars | user={} chars | max_tokens={} | temp={}",
             self.base.model,
             system.len(),
             user.len(),
             self.base.max_tokens,
+            temperature,
         );
         tracing::debug!("LLM system prompt:\n{}", system);
         tracing::debug!("LLM user prompt:\n{}", user);
@@ -309,7 +383,7 @@ impl LlmProvider for ChatProvider {
             model: &self.base.model,
             messages,
             max_tokens: self.base.max_tokens,
-            temperature: 0.1,
+            temperature,
         };
 
         let response = self
@@ -350,16 +424,7 @@ impl LlmProvider for ChatProvider {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("LLM response contained no choices"))?;
-        let content = choice.message.content;
-        if content.trim().is_empty() {
-            // Reasoning models can spend the whole output budget on hidden
-            // reasoning and return an empty `content`; silently compiling the
-            // empty string wasted a full compile loop in testing.
-            return Err(anyhow::anyhow!(
-                "LLM returned empty content (finish_reason={:?}); increase max_tokens or lower reasoning effort",
-                choice.finish_reason
-            ));
-        }
+        let content = extract_chat_content(choice)?;
 
         let usage = if let Some(u) = resp.usage {
             let input_tokens = u.prompt_tokens.unwrap_or(0) as usize;
@@ -412,13 +477,26 @@ impl AnthropicProvider {
 impl LlmProvider for AnthropicProvider {
     #[tracing::instrument(skip(self, system, user), fields(model = %self.base.model))]
     async fn complete(&self, system: &str, user: &str) -> Result<(String, TokenUsage)> {
+        self.complete_with_temperature(system, user, self.base.temperature)
+            .await
+    }
+
+    #[tracing::instrument(skip(self, system, user), fields(model = %self.base.model, temperature = %temperature))]
+    async fn complete_with_temperature(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+    ) -> Result<(String, TokenUsage)> {
+        let temperature = self.base.resolve_temperature(temperature);
         let endpoint = format!("{}/messages", self.base.base_url);
         tracing::info!(
-            "LLM request → {} | system={} chars | user={} chars | max_tokens={}",
+            "LLM request → {} | system={} chars | user={} chars | max_tokens={} | temp={}",
             self.base.model,
             system.len(),
             user.len(),
             self.base.max_tokens,
+            temperature,
         );
         tracing::debug!("LLM system prompt:\n{}", system);
         tracing::debug!("LLM user prompt:\n{}", user);
@@ -433,7 +511,7 @@ impl LlmProvider for AnthropicProvider {
             system,
             messages,
             max_tokens: self.base.max_tokens,
-            temperature: 0.1,
+            temperature,
         };
 
         let response = self
@@ -534,6 +612,48 @@ pub fn create_provider(config: &LlmConfig) -> Option<Box<dyn LlmProvider>> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Result of testing connectivity and completion against an LLM provider.
+pub struct LlmConnectionTest {
+    pub model: String,
+    pub base_url: String,
+    pub latency_ms: u64,
+    pub reply_preview: String,
+}
+
+const CONNECTION_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[tracing::instrument(skip_all)]
+pub async fn test_llm_connection(config: &LlmConfig) -> Result<LlmConnectionTest> {
+    let provider = create_provider(config)
+        .ok_or_else(|| anyhow::anyhow!("LLM provider not configured or missing API key"))?;
+    test_provider_connection_with_timeout(
+        provider.as_ref(),
+        &config.base_url,
+        CONNECTION_TEST_TIMEOUT,
+    )
+    .await
+}
+
+async fn test_provider_connection_with_timeout(
+    provider: &dyn LlmProvider,
+    base_url: &str,
+    timeout: Duration,
+) -> Result<LlmConnectionTest> {
+    let start = std::time::Instant::now();
+    let (reply, _usage) =
+        tokio::time::timeout(timeout, provider.complete("Reply with OK.", "ping"))
+            .await
+            .map_err(|_| anyhow::anyhow!("LLM connection test timed out after {:?}", timeout))??;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    Ok(LlmConnectionTest {
+        model: provider.model_name().to_string(),
+        base_url: base_url.trim_end_matches('/').to_string(),
+        latency_ms,
+        reply_preview: crate::observability::preview_text(&reply, 240),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +703,237 @@ mod tests {
 
         cfg.provider_enabled = false;
         assert!(create_provider(&cfg).is_none(), "disabled must not enable");
+    }
+
+    #[test]
+    fn chat_choice_message_deserializes_null_content_and_reports_finish_reason() {
+        let raw = r#"{
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "reasoning_content": "thought process here"
+                },
+                "finish_reason": "length"
+            }]
+        }"#;
+        let resp: ChatResponse =
+            serde_json::from_str(raw).expect("null content should deserialize");
+        let choice = resp.choices.into_iter().next().unwrap();
+        assert!(choice.message.content.is_none());
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("thought process here")
+        );
+
+        let err = extract_chat_content(choice).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("empty content"), "{msg}");
+        assert!(msg.contains("length"), "{msg}");
+    }
+
+    #[test]
+    fn chat_choice_message_deserializes_missing_content_and_reasoning() {
+        let raw = r#"{
+            "choices": [{
+                "message": {
+                    "reasoning": "hidden"
+                },
+                "finish_reason": "stop"
+            }]
+        }"#;
+        let resp: ChatResponse =
+            serde_json::from_str(raw).expect("missing content should deserialize");
+        let choice = resp.choices.into_iter().next().unwrap();
+        let err = extract_chat_content(choice).unwrap_err();
+        assert!(err.to_string().contains("empty content"));
+        assert!(err.to_string().contains("stop"));
+    }
+
+    #[test]
+    fn provider_base_clamps_and_defaults_temperature() {
+        let mut cfg = config_with_costs(0.15, 0.60);
+        cfg.temperature = f32::NAN;
+        assert!((ProviderBase::new(&cfg).temperature - 0.3).abs() < 1e-6);
+
+        cfg.temperature = 9.0;
+        let base = ProviderBase::new(&cfg);
+        assert!((base.temperature - 2.0).abs() < 1e-6);
+        assert!((base.resolve_temperature(-1.0) - 0.0).abs() < 1e-6);
+        assert!((base.resolve_temperature(f32::NAN) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn session_id_for_generates_unique_ids_and_honors_env_override() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvGuard {
+            key: "OPTIMUS_LLM_SESSION_ID",
+            prev: std::env::var("OPTIMUS_LLM_SESSION_ID").ok(),
+        };
+        std::env::remove_var("OPTIMUS_LLM_SESSION_ID");
+
+        assert!(session_id_for("https://api.openai.com/v1").is_none());
+
+        let s1 = session_id_for("https://opencode.ai/inference/go/openai/v1")
+            .expect("opencode.ai should receive a session ID");
+        let s2 = session_id_for("https://opencode.ai/inference/go/openai/v1")
+            .expect("opencode.ai should receive a session ID");
+        assert_eq!(s1.len(), 32);
+        assert_ne!(
+            s1, s2,
+            "consecutive generated session IDs should be distinct"
+        );
+
+        std::env::set_var("OPTIMUS_LLM_SESSION_ID", "  custom-session-42  ");
+        assert_eq!(
+            session_id_for("https://api.openai.com/v1").as_deref(),
+            Some("custom-session-42")
+        );
+        assert_eq!(
+            session_id_for("https://opencode.ai/inference/go/openai/v1").as_deref(),
+            Some("custom-session-42")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_llm_connection_errors_when_disabled_or_missing_key() {
+        let mut cfg = LlmConfig {
+            provider_enabled: false,
+            api_key: Some("sk-test".into()),
+            ..LlmConfig::default()
+        };
+        let err = test_llm_connection(&cfg)
+            .await
+            .expect_err("disabled provider must error");
+        assert!(
+            err.to_string()
+                .contains("LLM provider not configured or missing API key"),
+            "{err}"
+        );
+
+        cfg.provider_enabled = true;
+        cfg.api_key = Some("   ".into());
+        let err = test_llm_connection(&cfg)
+            .await
+            .expect_err("blank API key must error");
+        assert!(
+            err.to_string()
+                .contains("LLM provider not configured or missing API key"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_provider_connection_succeeds_with_mock_provider() {
+        struct MockPingProvider;
+
+        #[async_trait]
+        impl LlmProvider for MockPingProvider {
+            async fn complete(&self, system: &str, user: &str) -> Result<(String, TokenUsage)> {
+                assert_eq!(system, "Reply with OK.");
+                assert_eq!(user, "ping");
+                Ok(("  OK  \n".to_string(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-ping-model"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let res = test_provider_connection_with_timeout(
+            &MockPingProvider,
+            "https://example.invalid/v1/",
+            CONNECTION_TEST_TIMEOUT,
+        )
+        .await
+        .expect("mock provider connection test should succeed");
+        assert_eq!(res.model, "mock-ping-model");
+        assert_eq!(res.base_url, "https://example.invalid/v1");
+        assert_eq!(res.reply_preview, "OK");
+    }
+
+    #[tokio::test]
+    async fn test_provider_connection_times_out_on_stalled_provider() {
+        struct StalledProvider;
+
+        #[async_trait]
+        impl LlmProvider for StalledProvider {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(("OK".to_string(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "stalled-model"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let err = test_provider_connection_with_timeout(
+            &StalledProvider,
+            "https://example.invalid/v1",
+            Duration::from_millis(30),
+        )
+        .await
+        .expect_err("stalled provider must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_llm_connection_succeeds_with_local_http_mock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let cfg = LlmConfig {
+            provider_enabled: true,
+            api_key: Some("test-key".into()),
+            base_url: format!("http://{}/v1", addr),
+            model: "local-mock-model".into(),
+            ..LlmConfig::default()
+        };
+
+        let res = test_llm_connection(&cfg)
+            .await
+            .expect("local mock server connection test should succeed");
+        assert_eq!(res.model, "local-mock-model");
+        assert_eq!(res.base_url, format!("http://{}/v1", addr));
+        assert_eq!(res.reply_preview, "OK");
+        let _ = server.await;
     }
 }

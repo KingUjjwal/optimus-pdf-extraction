@@ -62,6 +62,10 @@ pub struct LlmCallRecord {
     pub error_kind: Option<LlmErrorKind>,
     pub error_message: Option<String>,
     pub timestamp: String,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub response_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +242,28 @@ fn classify_llm_error(err: &anyhow::Error) -> LlmErrorKind {
     LlmErrorKind::Other(err.to_string())
 }
 
+const RESPONSE_PREVIEW_MAX_CHARS: usize = 240;
+
+/// Returns a char-boundary-safe trimmed preview capped at `max_chars` Unicode scalar values.
+pub(crate) fn preview_text(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    match trimmed.char_indices().nth(max_chars) {
+        Some(_) if max_chars > 1 => {
+            let cut_idx = trimmed
+                .char_indices()
+                .nth(max_chars - 1)
+                .map(|(idx, _)| idx)
+                .unwrap_or(trimmed.len());
+            format!("{}…", trimmed[..cut_idx].trim_end())
+        }
+        Some((idx, _)) => trimmed[..idx].to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
 #[tracing::instrument(skip_all)]
 pub async fn record_llm_call(
     provider: &dyn LlmProvider,
@@ -247,8 +273,26 @@ pub async fn record_llm_call(
     history: Option<&LlmCallHistory>,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
 ) -> Result<(String, TokenUsage)> {
+    record_llm_call_with_temperature(provider, call_type, system, user, None, history, event_tx)
+        .await
+}
+
+#[tracing::instrument(skip_all)]
+pub async fn record_llm_call_with_temperature(
+    provider: &dyn LlmProvider,
+    call_type: LlmCallType,
+    system: &str,
+    user: &str,
+    temperature: Option<f32>,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+) -> Result<(String, TokenUsage)> {
+    let temperature = temperature.and_then(crate::config::sanitize_temperature);
     let start = Instant::now();
-    let result = provider.complete(system, user).await;
+    let result = match temperature {
+        Some(t) => provider.complete_with_temperature(system, user, t).await,
+        None => provider.complete(system, user).await,
+    };
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let record = match &result {
@@ -275,6 +319,8 @@ pub async fn record_llm_call(
                 error_kind: None,
                 error_message: None,
                 timestamp: chrono::Utc::now().to_rfc3339(),
+                temperature,
+                response_preview: Some(preview_text(response, RESPONSE_PREVIEW_MAX_CHARS)),
             }
         }
         Err(e) => {
@@ -299,6 +345,8 @@ pub async fn record_llm_call(
                 error_kind: Some(error_kind),
                 error_message: Some(e.to_string()),
                 timestamp: chrono::Utc::now().to_rfc3339(),
+                temperature,
+                response_preview: None,
             }
         }
     };
@@ -334,6 +382,8 @@ mod tests {
             error_kind: None,
             error_message: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
+            temperature: None,
+            response_preview: None,
         }
     }
 
@@ -387,5 +437,99 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert_eq!(on_disk.lines().count(), 2);
         assert_eq!(history.aggregate().total_cost_cents, 3 + 4);
+    }
+
+    #[test]
+    fn legacy_llm_call_record_deserializes_without_new_fields() {
+        let legacy_json = r#"{"call_type":"SchemaDiscovery","model":"gpt-4o","system_chars":100,"user_chars":200,"response_chars":50,"latency_ms":321,"token_usage":{"input_tokens":10,"output_tokens":20,"estimated_cost_cents":2},"success":true,"error_kind":null,"error_message":null,"timestamp":"2026-01-01T00:00:00Z"}"#;
+        let record: LlmCallRecord =
+            serde_json::from_str(legacy_json).expect("legacy LlmCallRecord should deserialize");
+        assert_eq!(record.model, "gpt-4o");
+        assert!(record.temperature.is_none());
+        assert!(record.response_preview.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_llm_call_with_temperature_populates_metadata_and_safe_preview() {
+        struct MockLlm {
+            reply: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MockLlm {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            async fn complete_with_temperature(
+                &self,
+                _system: &str,
+                _user: &str,
+                _temperature: f32,
+            ) -> Result<(String, TokenUsage)> {
+                Ok((self.reply.clone(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-obs"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let long_utf8 = "é".repeat(300);
+        let llm = MockLlm { reply: long_utf8 };
+        let history = LlmCallHistory::new(4);
+
+        let _ = record_llm_call_with_temperature(
+            &llm,
+            LlmCallType::SchemaDiscovery,
+            "sys",
+            "usr",
+            Some(0.8),
+            Some(&history),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let recent = history.recent(1);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].temperature, Some(0.8));
+        let preview = recent[0]
+            .response_preview
+            .as_deref()
+            .expect("preview should be populated");
+        assert!(preview.chars().count() <= RESPONSE_PREVIEW_MAX_CHARS);
+        assert!(preview.ends_with('…'));
+
+        // NaN and out-of-range values must be sanitized before persisting.
+        let _ = record_llm_call_with_temperature(
+            &llm,
+            LlmCallType::SchemaDiscovery,
+            "sys",
+            "usr",
+            Some(f32::NAN),
+            Some(&history),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.recent(1)[0].temperature, None);
+
+        let _ = record_llm_call_with_temperature(
+            &llm,
+            LlmCallType::SchemaDiscovery,
+            "sys",
+            "usr",
+            Some(99.0),
+            Some(&history),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.recent(1)[0].temperature, Some(2.0));
     }
 }

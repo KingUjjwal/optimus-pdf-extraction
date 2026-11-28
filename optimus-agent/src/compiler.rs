@@ -168,6 +168,114 @@ pub struct LayoutManifest {
     pub cache_version: u32,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Log entry for a single compile, validation, or LLM fix step.
+pub struct CompileAttemptLog {
+    pub attempt: u32,
+    pub phase: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    pub stderr: String,
+    pub code_snapshot: String,
+}
+
+#[derive(Debug, Clone)]
+/// Real-time progress events emitted during WASM codegen, compile, and validation.
+pub enum CompileProgressEvent {
+    CodeGenerated {
+        code: String,
+        model: String,
+        lines: usize,
+    },
+    CompileAttempt {
+        attempt: u32,
+        max_attempts: u32,
+        success: bool,
+        duration_ms: u64,
+        stderr: String,
+    },
+    ValidationAttempt {
+        attempt: u32,
+        max_attempts: u32,
+        success: bool,
+        detail: String,
+    },
+    LlmFix {
+        phase: String,
+        attempt: u32,
+        code: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+/// Detailed output of a successful WASM compilation and validation run.
+pub struct CompilationResult {
+    pub wasm_bytes: Vec<u8>,
+    pub source_code: String,
+    pub manifest: LayoutManifest,
+    pub attempts: Vec<CompileAttemptLog>,
+}
+
+#[derive(Debug, Clone)]
+/// Detailed failure preserving the last generated Rust source, compiler/validation
+/// diagnostics, and all recorded attempt logs.
+pub struct CompilationFailure {
+    pub error: String,
+    pub last_source_code: String,
+    pub last_stderr: String,
+    pub attempts: Vec<CompileAttemptLog>,
+}
+
+impl std::fmt::Display for CompilationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for CompilationFailure {}
+
+fn emit_progress(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
+    event: CompileProgressEvent,
+) {
+    if let Some(tx) = tx {
+        let _ = tx.send(event);
+    }
+}
+
+fn record_attempt(
+    attempts: &mut Vec<CompileAttemptLog>,
+    attempt: u32,
+    phase: &str,
+    duration_ms: u64,
+    success: bool,
+    stderr: impl Into<String>,
+    code_snapshot: &str,
+) {
+    attempts.push(CompileAttemptLog {
+        attempt,
+        phase: phase.to_string(),
+        duration_ms,
+        success,
+        stderr: stderr.into(),
+        code_snapshot: code_snapshot.to_string(),
+    });
+}
+
+fn make_failure(
+    error: impl Into<String>,
+    last_source_code: String,
+    last_stderr: String,
+    attempts: Vec<CompileAttemptLog>,
+) -> CompilationFailure {
+    CompilationFailure {
+        error: error.into(),
+        last_source_code,
+        last_stderr,
+        attempts,
+    }
+}
+
 /// Bumped whenever the embedded guest stdlib or generated-module contract
 /// changes. Cached WASM built from an older guest must be recompiled instead of
 /// served. v4 changed the multi-page coordinate space and `_confidence` JSON;
@@ -290,15 +398,66 @@ pub async fn compile_extraction_logic_with_flat_graph(
     history: Option<&LlmCallHistory>,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
 ) -> Result<Vec<u8>> {
+    compile_extraction_logic_detailed(
+        layout_id,
+        graph,
+        precomputed_flat_graph,
+        schema,
+        cache_dir,
+        config,
+        provider,
+        cost_tracker,
+        history,
+        event_tx,
+        None,
+    )
+    .await
+    .map(|res| res.wasm_bytes)
+    .map_err(|f| anyhow!(f.error))
+}
+
+/// Compiles and validates the WASM extraction logic, returning full diagnostics
+/// (`CompilationResult` with source, manifest, and attempt logs) or
+/// `CompilationFailure` preserving the last generated Rust code, stderr, and
+/// attempt logs on any error. Optionally streams `CompileProgressEvent` updates.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, fields(layout_id = %layout_id))]
+pub async fn compile_extraction_logic_detailed(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    precomputed_flat_graph: Option<&str>,
+    schema: &str,
+    cache_dir: &Path,
+    config: &CompilationConfig,
+    provider: Option<&dyn LlmProvider>,
+    cost_tracker: &mut CostTracker,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+    progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
+) -> std::result::Result<CompilationResult, CompilationFailure> {
     // Serialize only re-entrant compiles of the *same* layout. Different layouts
     // use different temp dirs; cargo's own target-dir lock handles cross-layout
     // concurrency on the shared wasm target dir.
     let _compile_guard = layout_compile_lock(layout_id).lock_owned().await;
+    let mut attempts: Vec<CompileAttemptLog> = Vec::new();
+    let mut last_stderr = String::new();
 
     if !is_canonical_layout_id(layout_id) {
-        return Err(anyhow!("invalid layout id: {}", layout_id));
+        return Err(make_failure(
+            format!("invalid layout id: {}", layout_id),
+            String::new(),
+            last_stderr,
+            attempts,
+        ));
     }
-    fs::create_dir_all(cache_dir)?;
+    if let Err(e) = fs::create_dir_all(cache_dir) {
+        return Err(make_failure(
+            e.to_string(),
+            String::new(),
+            last_stderr,
+            attempts,
+        ));
+    }
     // A requested compile supersedes any previous artifact for this layout.
     clear_stale_artifacts(cache_dir, layout_id);
     let wasm_target_dir = cache_dir.join("wasm_target");
@@ -325,12 +484,22 @@ pub async fn compile_extraction_logic_with_flat_graph(
         history,
         event_tx,
     )
-    .await?;
+    .await
+    .map_err(|e| make_failure(e.to_string(), String::new(), String::new(), Vec::new()))?;
     cost_tracker.record(layout_id, &init_usage);
 
     let model_name = provider
         .map(|p| p.model_name().to_string())
         .unwrap_or_else(|| "offline".into());
+    emit_progress(
+        progress_tx,
+        CompileProgressEvent::CodeGenerated {
+            code: rust_code.clone(),
+            model: model_name.clone(),
+            lines: rust_code.lines().count(),
+        },
+    );
+
     let mut compile_attempts = 0u32;
     let mut extraction_attempts = 0u32;
     let mut llm_fix_count = 0u32;
@@ -348,7 +517,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
     // The crate skeleton is constant for this compile: write it before the loop
     // (and overwrite any stale crate from a crashed older run). Only `src/lib.rs`
     // is rewritten per attempt inside the loops below.
-    prepare_temp_crate(&temp_crate_dir, layout_id)?;
+    if let Err(e) = prepare_temp_crate(&temp_crate_dir, layout_id) {
+        return Err(make_failure(
+            e.to_string(),
+            rust_code,
+            last_stderr,
+            attempts,
+        ));
+    }
 
     // === COMPILE LOOP ===
     tracing::info!(
@@ -366,7 +542,12 @@ pub async fn compile_extraction_logic_with_flat_graph(
         // the "additional" cost too, double-counting and halving the budget.
         if cost_limit_exceeded(cost_tracker, layout_id, config) {
             tracing::error!("Cost limit exceeded for layout {}", layout_id);
-            return Err(anyhow!("Cost limit exceeded for layout {}", layout_id));
+            return Err(make_failure(
+                format!("Cost limit exceeded for layout {}", layout_id),
+                rust_code,
+                last_stderr,
+                attempts,
+            ));
         }
 
         let compile_start = Instant::now();
@@ -383,18 +564,60 @@ pub async fn compile_extraction_logic_with_flat_graph(
         let code_is_valid = !rust_code.trim().is_empty() && rust_code.contains("fn extract");
         let mut stderr;
         if code_is_valid {
-            fs::write(&rs_path, &rust_code)?;
+            if let Err(e) = fs::write(&rs_path, &rust_code) {
+                return Err(make_failure(
+                    e.to_string(),
+                    rust_code,
+                    last_stderr,
+                    attempts,
+                ));
+            }
 
             let src_dir = temp_crate_dir.join("src");
-            write_guest_lib(&src_dir, &rust_code)?;
+            if let Err(e) = write_guest_lib(&src_dir, &rust_code) {
+                return Err(make_failure(
+                    e.to_string(),
+                    rust_code,
+                    last_stderr,
+                    attempts,
+                ));
+            }
 
-            let output = cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
+            let output = match cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
                 .output()
                 .await
-                .map_err(|e| anyhow!("Failed to invoke cargo: {}", e))?;
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let duration_ms = compile_start.elapsed().as_millis() as u64;
+                    let msg = format!("Failed to invoke cargo: {}", e);
+                    last_stderr = msg.clone();
+                    record_attempt(
+                        &mut attempts,
+                        compile_attempts + 1,
+                        "compile",
+                        duration_ms,
+                        false,
+                        &msg,
+                        &rust_code,
+                    );
+                    emit_progress(
+                        progress_tx,
+                        CompileProgressEvent::CompileAttempt {
+                            attempt: compile_attempts + 1,
+                            max_attempts: config.max_compile_retries,
+                            success: false,
+                            duration_ms,
+                            stderr: msg.clone(),
+                        },
+                    );
+                    return Err(make_failure(msg, rust_code, last_stderr, attempts));
+                }
+            };
 
             compile_attempts += 1;
             let elapsed = compile_start.elapsed();
+            let duration_ms = elapsed.as_millis() as u64;
 
             let stdout = String::from_utf8_lossy(&output.stdout);
             stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -422,7 +645,33 @@ pub async fn compile_extraction_logic_with_flat_graph(
                                 bytes.len(),
                                 exports.join(","),
                             );
-                            fs::write(&wasm_path, bytes)?;
+                            if let Err(e) = fs::write(&wasm_path, bytes) {
+                                return Err(make_failure(
+                                    e.to_string(),
+                                    rust_code,
+                                    last_stderr,
+                                    attempts,
+                                ));
+                            }
+                            record_attempt(
+                                &mut attempts,
+                                compile_attempts,
+                                "compile",
+                                duration_ms,
+                                true,
+                                &stderr,
+                                &rust_code,
+                            );
+                            emit_progress(
+                                progress_tx,
+                                CompileProgressEvent::CompileAttempt {
+                                    attempt: compile_attempts,
+                                    max_attempts: config.max_compile_retries,
+                                    success: true,
+                                    duration_ms,
+                                    stderr,
+                                },
+                            );
                             break;
                         }
                         Ok(exports) => {
@@ -466,6 +715,28 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 "generated code contains no `extract` function — skipped cargo build".to_string();
         }
 
+        let duration_ms = compile_start.elapsed().as_millis() as u64;
+        last_stderr = stderr.clone();
+        record_attempt(
+            &mut attempts,
+            compile_attempts,
+            "compile",
+            duration_ms,
+            false,
+            &stderr,
+            &rust_code,
+        );
+        emit_progress(
+            progress_tx,
+            CompileProgressEvent::CompileAttempt {
+                attempt: compile_attempts,
+                max_attempts: config.max_compile_retries,
+                success: false,
+                duration_ms,
+                stderr: stderr.clone(),
+            },
+        );
+
         tracing::warn!(
             "compile attempt {}/{} failed after {:.2}s\nstderr:\n{}",
             compile_attempts,
@@ -478,10 +749,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
             let _ = fs::remove_file(&rs_path);
             let _ = fs::remove_file(&wasm_path);
             tracing::error!("Compilation failed after {} attempts", compile_attempts);
-            return Err(anyhow!(
-                "Compilation failed after {} attempts: {}",
-                compile_attempts,
-                stderr
+            return Err(make_failure(
+                format!(
+                    "Compilation failed after {} attempts: {}",
+                    compile_attempts, stderr
+                ),
+                rust_code,
+                stderr,
+                attempts,
             ));
         }
 
@@ -491,6 +766,7 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 "Invoking LLM fix for compilation errors (attempt {})",
                 compile_attempts
             );
+            let fix_start = Instant::now();
             let fix_prompt = templates::compilation_fix_user(&rust_code, &stderr);
             tracing::debug!("Compilation fix prompt ({} chars)", fix_prompt.len());
             let (fixed_code, usage) = record_llm_call(
@@ -501,7 +777,16 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 history,
                 event_tx,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                make_failure(
+                    e.to_string(),
+                    rust_code.clone(),
+                    last_stderr.clone(),
+                    attempts.clone(),
+                )
+            })?;
+            let fix_duration_ms = fix_start.elapsed().as_millis() as u64;
             tracing::info!(
                 "LLM fix returned: {} bytes | cost=${:.4}",
                 fixed_code.len(),
@@ -510,13 +795,32 @@ pub async fn compile_extraction_logic_with_flat_graph(
             rust_code = fixed_code;
             total_usage.add(&usage);
             cost_tracker.record(layout_id, &usage);
+            record_attempt(
+                &mut attempts,
+                compile_attempts,
+                "compile_fix",
+                fix_duration_ms,
+                true,
+                "",
+                &rust_code,
+            );
+            emit_progress(
+                progress_tx,
+                CompileProgressEvent::LlmFix {
+                    phase: "compile".into(),
+                    attempt: compile_attempts,
+                    code: rust_code.clone(),
+                },
+            );
         } else {
             let _ = fs::remove_file(&rs_path);
             let _ = fs::remove_file(&wasm_path);
             tracing::error!("Compilation failed and no LLM provider available");
-            return Err(anyhow!(
-                "Compilation failed and no LLM provider for fix: {}",
-                stderr
+            return Err(make_failure(
+                format!("Compilation failed and no LLM provider for fix: {}", stderr),
+                rust_code,
+                stderr,
+                attempts,
             ));
         }
 
@@ -524,7 +828,17 @@ pub async fn compile_extraction_logic_with_flat_graph(
         backoff_ms *= 2;
     }
 
-    let mut wasm_bytes = fs::read(&wasm_path)?;
+    let mut wasm_bytes = match fs::read(&wasm_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(make_failure(
+                e.to_string(),
+                rust_code,
+                last_stderr,
+                attempts,
+            ));
+        }
+    };
 
     // === EXTRACTION VALIDATION LOOP ===
     tracing::info!(
@@ -545,10 +859,16 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 "Cost limit exceeded for layout {} during extraction validation",
                 layout_id
             );
-            return Err(anyhow!("Cost limit exceeded for layout {}", layout_id));
+            return Err(make_failure(
+                format!("Cost limit exceeded for layout {}", layout_id),
+                rust_code,
+                last_stderr,
+                attempts,
+            ));
         }
 
         extraction_attempts += 1;
+        let val_start = Instant::now();
 
         let exec_error: Option<String>;
         let output_json = if let Some(err) = pending_recompile_error.take() {
@@ -568,6 +888,7 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 Err(e) => {
                     let msg = e.to_string();
                     exec_error = Some(msg.clone());
+                    last_stderr = msg.clone();
                     tracing::warn!(
                         "WASM execution failed for {} (attempt {}/{}): {}",
                         crate::display_id(layout_id),
@@ -576,12 +897,35 @@ pub async fn compile_extraction_logic_with_flat_graph(
                         msg,
                     );
                     if extraction_attempts >= config.max_extraction_retries {
+                        let duration_ms = val_start.elapsed().as_millis() as u64;
+                        record_attempt(
+                            &mut attempts,
+                            extraction_attempts,
+                            "validation",
+                            duration_ms,
+                            false,
+                            &msg,
+                            &rust_code,
+                        );
+                        emit_progress(
+                            progress_tx,
+                            CompileProgressEvent::ValidationAttempt {
+                                attempt: extraction_attempts,
+                                max_attempts: config.max_extraction_retries,
+                                success: false,
+                                detail: msg.clone(),
+                            },
+                        );
                         let _ = fs::remove_file(&rs_path);
                         let _ = fs::remove_file(&wasm_path);
-                        return Err(anyhow!(
-                            "WASM execution failed after {} extraction attempts: {}",
-                            extraction_attempts,
+                        return Err(make_failure(
+                            format!(
+                                "WASM execution failed after {} extraction attempts: {}",
+                                extraction_attempts, msg
+                            ),
+                            rust_code,
                             msg,
+                            attempts,
                         ));
                     }
                     String::new()
@@ -589,13 +933,43 @@ pub async fn compile_extraction_logic_with_flat_graph(
             }
         };
 
-        let schema_fields = codegen::parse_schema_fields(schema)?;
+        let schema_fields = match codegen::parse_schema_fields(schema) {
+            Ok(fields) => fields,
+            Err(e) => {
+                return Err(make_failure(
+                    e.to_string(),
+                    rust_code,
+                    last_stderr,
+                    attempts,
+                ));
+            }
+        };
+        let mut val_detail: Option<String> = None;
         if !output_json.is_empty() {
             let parsed: Result<serde_json::Value, _> = serde_json::from_str(&output_json);
             if let Ok(ref val) = parsed {
                 if schema_matches(val, &schema_fields)
                     && !extraction_is_empty(val, &schema_fields, expects_rows)
                 {
+                    let duration_ms = val_start.elapsed().as_millis() as u64;
+                    record_attempt(
+                        &mut attempts,
+                        extraction_attempts,
+                        "validation",
+                        duration_ms,
+                        true,
+                        "",
+                        &rust_code,
+                    );
+                    emit_progress(
+                        progress_tx,
+                        CompileProgressEvent::ValidationAttempt {
+                            attempt: extraction_attempts,
+                            max_attempts: config.max_extraction_retries,
+                            success: true,
+                            detail: format!("{} fields matched", schema_fields.len()),
+                        },
+                    );
                     tracing::info!(
                         "extraction OK → {} fields matched after {} validation attempts",
                         schema_fields.len(),
@@ -608,14 +982,48 @@ pub async fn compile_extraction_logic_with_flat_graph(
                     .filter(|f| !field_matches(val, f))
                     .map(|f| f.name.clone())
                     .collect();
-                tracing::debug!(
-                    "Extraction validation: missing fields: {:?}, empty={}, got: {}",
+                let is_empty = extraction_is_empty(val, &schema_fields, expects_rows);
+                let detail = format!(
+                    "missing fields: {:?}, empty={}, got: {}",
                     missing,
-                    extraction_is_empty(val, &schema_fields, expects_rows),
+                    is_empty,
                     truncate_chars(&output_json, 200),
                 );
+                tracing::debug!("Extraction validation: {}", detail);
+                val_detail = Some(detail);
+            } else if let Err(ref e) = parsed {
+                val_detail = Some(format!(
+                    "invalid JSON output ({}): {}",
+                    e,
+                    truncate_chars(&output_json, 200)
+                ));
             }
         }
+
+        let failure_detail = exec_error
+            .clone()
+            .or(val_detail)
+            .unwrap_or_else(|| "no output".to_string());
+        last_stderr = failure_detail.clone();
+        let val_duration_ms = val_start.elapsed().as_millis() as u64;
+        record_attempt(
+            &mut attempts,
+            extraction_attempts,
+            "validation",
+            val_duration_ms,
+            false,
+            &failure_detail,
+            &rust_code,
+        );
+        emit_progress(
+            progress_tx,
+            CompileProgressEvent::ValidationAttempt {
+                attempt: extraction_attempts,
+                max_attempts: config.max_extraction_retries,
+                success: false,
+                detail: failure_detail,
+            },
+        );
 
         // A fix is warranted when the module either crashed at runtime or
         // produced JSON that doesn't match the schema. Runtime crashes get the
@@ -628,9 +1036,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
         } else {
             let _ = fs::remove_file(&rs_path);
             let _ = fs::remove_file(&wasm_path);
-            return Err(anyhow!(
-                "Extraction produced no output after {} attempts",
-                extraction_attempts,
+            return Err(make_failure(
+                format!(
+                    "Extraction produced no output after {} attempts",
+                    extraction_attempts
+                ),
+                rust_code,
+                last_stderr,
+                attempts,
             ));
         };
 
@@ -642,11 +1055,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
             } else {
                 truncate_chars(&output_json, 200).to_string()
             };
-            return Err(anyhow!(
-                "Extraction validation failed after {} attempts: expected schema {} got {}",
-                extraction_attempts,
-                schema,
-                got
+            return Err(make_failure(
+                format!(
+                    "Extraction validation failed after {} attempts: expected schema {} got {}",
+                    extraction_attempts, schema, got
+                ),
+                rust_code,
+                last_stderr,
+                attempts,
             ));
         }
 
@@ -657,6 +1073,7 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 extraction_attempts,
             );
             tracing::debug!("Extraction fix prompt ({} chars)", fix_prompt.len());
+            let fix_start = Instant::now();
             let (fixed_code, usage) = record_llm_call(
                 llm,
                 LlmCallType::ExtractionFix,
@@ -665,7 +1082,16 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 history,
                 event_tx,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                make_failure(
+                    e.to_string(),
+                    rust_code.clone(),
+                    last_stderr.clone(),
+                    attempts.clone(),
+                )
+            })?;
+            let fix_duration_ms = fix_start.elapsed().as_millis() as u64;
             tracing::info!(
                 "LLM fix returned: {} bytes | cost=${:.4}",
                 fixed_code.len(),
@@ -674,6 +1100,23 @@ pub async fn compile_extraction_logic_with_flat_graph(
             rust_code = fixed_code;
             total_usage.add(&usage);
             cost_tracker.record(layout_id, &usage);
+            record_attempt(
+                &mut attempts,
+                extraction_attempts,
+                "extraction_fix",
+                fix_duration_ms,
+                true,
+                "",
+                &rust_code,
+            );
+            emit_progress(
+                progress_tx,
+                CompileProgressEvent::LlmFix {
+                    phase: "extraction".into(),
+                    attempt: extraction_attempts,
+                    code: rust_code.clone(),
+                },
+            );
         } else {
             let got = if output_json.is_empty() {
                 exec_error.as_deref().unwrap_or("no output").to_string()
@@ -681,9 +1124,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
                 truncate_chars(&output_json, 200).to_string()
             };
             tracing::error!("Extraction validation failed and no LLM provider available");
-            return Err(anyhow!(
-                "Extraction validation failed after {} attempts and no LLM provider for fix: expected schema {} got {}",
-                extraction_attempts, schema, got,
+            return Err(make_failure(
+                format!(
+                    "Extraction validation failed after {} attempts and no LLM provider for fix: expected schema {} got {}",
+                    extraction_attempts, schema, got
+                ),
+                rust_code,
+                last_stderr,
+                attempts,
             ));
         }
 
@@ -694,21 +1142,84 @@ pub async fn compile_extraction_logic_with_flat_graph(
             config.max_extraction_retries,
         );
         let recompile_start = Instant::now();
-        fs::write(&rs_path, &rust_code)?;
+        if let Err(e) = fs::write(&rs_path, &rust_code) {
+            return Err(make_failure(
+                e.to_string(),
+                rust_code,
+                last_stderr,
+                attempts,
+            ));
+        }
         let temp_crate_dir = cache_dir.join(format!("temp_crate_{}", layout_id));
         let src_dir = temp_crate_dir.join("src");
-        fs::create_dir_all(&src_dir)?;
-        write_guest_lib(&src_dir, &rust_code)?;
+        if let Err(e) = fs::create_dir_all(&src_dir)
+            .and_then(|_| write_guest_lib(&src_dir, &rust_code).map_err(std::io::Error::other))
+        {
+            return Err(make_failure(
+                e.to_string(),
+                rust_code,
+                last_stderr,
+                attempts,
+            ));
+        }
 
-        let output = cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
+        let output = match cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
             .output()
             .await
-            .map_err(|e| anyhow!("Failed to invoke cargo for fix: {}", e))?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let rec_duration_ms = recompile_start.elapsed().as_millis() as u64;
+                let msg = format!("Failed to invoke cargo for fix: {}", e);
+                last_stderr = msg.clone();
+                record_attempt(
+                    &mut attempts,
+                    extraction_attempts,
+                    "recompile",
+                    rec_duration_ms,
+                    false,
+                    &msg,
+                    &rust_code,
+                );
+                emit_progress(
+                    progress_tx,
+                    CompileProgressEvent::CompileAttempt {
+                        attempt: extraction_attempts,
+                        max_attempts: config.max_compile_retries,
+                        success: false,
+                        duration_ms: rec_duration_ms,
+                        stderr: msg.clone(),
+                    },
+                );
+                return Err(make_failure(msg, rust_code, last_stderr, attempts));
+            }
+        };
 
-        let rec_stderr = String::from_utf8_lossy(&output.stderr);
+        let rec_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let rec_elapsed = recompile_start.elapsed();
+        let rec_duration_ms = rec_elapsed.as_millis() as u64;
 
         if !output.status.success() {
+            last_stderr = rec_stderr.clone();
+            record_attempt(
+                &mut attempts,
+                extraction_attempts,
+                "recompile",
+                rec_duration_ms,
+                false,
+                &rec_stderr,
+                &rust_code,
+            );
+            emit_progress(
+                progress_tx,
+                CompileProgressEvent::CompileAttempt {
+                    attempt: extraction_attempts,
+                    max_attempts: config.max_compile_retries,
+                    success: false,
+                    duration_ms: rec_duration_ms,
+                    stderr: rec_stderr.clone(),
+                },
+            );
             tracing::warn!(
                 "Recompilation for fix FAILED ({:.2}s)\n{}",
                 rec_elapsed.as_secs_f64(),
@@ -718,7 +1229,12 @@ pub async fn compile_extraction_logic_with_flat_graph(
             if extraction_attempts >= config.max_extraction_retries {
                 let _ = fs::remove_file(&rs_path);
                 let _ = fs::remove_file(&wasm_path);
-                return Err(anyhow!("Recompilation for fix failed: {}", rec_stderr));
+                return Err(make_failure(
+                    format!("Recompilation for fix failed: {}", rec_stderr),
+                    rust_code,
+                    rec_stderr,
+                    attempts,
+                ));
             }
             continue;
         }
@@ -730,27 +1246,105 @@ pub async fn compile_extraction_logic_with_flat_graph(
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::error!("Could not read recompiled WASM {:?}: {}", compiled_wasm, e);
-                return Err(anyhow!("Could not read recompiled WASM: {}", e));
+                let msg = format!("Could not read recompiled WASM: {}", e);
+                last_stderr = msg.clone();
+                record_attempt(
+                    &mut attempts,
+                    extraction_attempts,
+                    "recompile",
+                    rec_duration_ms,
+                    false,
+                    &msg,
+                    &rust_code,
+                );
+                return Err(make_failure(msg, rust_code, last_stderr, attempts));
             }
         };
         match wasm_exports(&bytes) {
             Ok(exports) if exports.iter().any(|e| e == "extract") => {
-                fs::write(&wasm_path, &bytes)?;
+                if let Err(e) = fs::write(&wasm_path, &bytes) {
+                    return Err(make_failure(
+                        e.to_string(),
+                        rust_code,
+                        last_stderr,
+                        attempts,
+                    ));
+                }
+                record_attempt(
+                    &mut attempts,
+                    extraction_attempts,
+                    "recompile",
+                    rec_duration_ms,
+                    true,
+                    &rec_stderr,
+                    &rust_code,
+                );
+                emit_progress(
+                    progress_tx,
+                    CompileProgressEvent::CompileAttempt {
+                        attempt: extraction_attempts,
+                        max_attempts: config.max_compile_retries,
+                        success: true,
+                        duration_ms: rec_duration_ms,
+                        stderr: rec_stderr,
+                    },
+                );
                 wasm_bytes = bytes;
             }
             Ok(exports) => {
                 // Keep the previous module in `wasm_bytes`; the next loop
                 // iteration feeds this error to the LLM instead of executing a
                 // module that can never be called.
-                pending_recompile_error = Some(format!(
+                let err_msg = format!(
                     "recompiled module exports [{}] but has no 'extract' export",
                     exports.join(", ")
-                ));
+                );
+                last_stderr = err_msg.clone();
+                record_attempt(
+                    &mut attempts,
+                    extraction_attempts,
+                    "recompile",
+                    rec_duration_ms,
+                    false,
+                    &err_msg,
+                    &rust_code,
+                );
+                emit_progress(
+                    progress_tx,
+                    CompileProgressEvent::CompileAttempt {
+                        attempt: extraction_attempts,
+                        max_attempts: config.max_compile_retries,
+                        success: false,
+                        duration_ms: rec_duration_ms,
+                        stderr: err_msg.clone(),
+                    },
+                );
+                pending_recompile_error = Some(err_msg);
                 continue;
             }
             Err(e) => {
-                pending_recompile_error =
-                    Some(format!("could not inspect recompiled wasm exports: {}", e));
+                let err_msg = format!("could not inspect recompiled wasm exports: {}", e);
+                last_stderr = err_msg.clone();
+                record_attempt(
+                    &mut attempts,
+                    extraction_attempts,
+                    "recompile",
+                    rec_duration_ms,
+                    false,
+                    &err_msg,
+                    &rust_code,
+                );
+                emit_progress(
+                    progress_tx,
+                    CompileProgressEvent::CompileAttempt {
+                        attempt: extraction_attempts,
+                        max_attempts: config.max_compile_retries,
+                        success: false,
+                        duration_ms: rec_duration_ms,
+                        stderr: err_msg.clone(),
+                    },
+                );
+                pending_recompile_error = Some(err_msg);
                 continue;
             }
         }
@@ -758,7 +1352,14 @@ pub async fn compile_extraction_logic_with_flat_graph(
 
     // Persist artifacts
     let final_wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    fs::write(&final_wasm_path, &wasm_bytes)?;
+    if let Err(e) = fs::write(&final_wasm_path, &wasm_bytes) {
+        return Err(make_failure(
+            e.to_string(),
+            rust_code,
+            last_stderr,
+            attempts,
+        ));
+    }
 
     let artifact_dir = cache_dir.join(layout_id);
     if let Err(e) = fs::create_dir_all(&artifact_dir) {
@@ -785,6 +1386,7 @@ pub async fn compile_extraction_logic_with_flat_graph(
             tracing::warn!("Failed to write manifest.json to {:?}: {}", artifact_dir, e);
         }
     }
+    persist_compile_attempts(&artifact_dir, &attempts);
 
     tracing::info!(
         "compile pipeline DONE | layout={} | model={} | compile_attempts={} | extraction_attempts={} | wasm={} bytes | total_cost=${:.4}",
@@ -796,7 +1398,39 @@ pub async fn compile_extraction_logic_with_flat_graph(
         total_usage.estimated_cost_cents as f64 / 100.0,
     );
 
-    Ok(wasm_bytes)
+    Ok(CompilationResult {
+        wasm_bytes,
+        source_code: rust_code,
+        manifest,
+        attempts,
+    })
+}
+
+fn persist_compile_attempts(artifact_dir: &Path, attempts: &[CompileAttemptLog]) {
+    if let Ok(json) = serde_json::to_string_pretty(attempts) {
+        if let Err(e) = fs::write(artifact_dir.join("compile_attempts.json"), json) {
+            tracing::warn!(
+                "Failed to write compile_attempts.json to {:?}: {}",
+                artifact_dir,
+                e
+            );
+        }
+    }
+}
+
+/// Loads persisted compile/validation attempt logs for `layout_id` from
+/// `{cache_dir}/{layout_id}/compile_attempts.json`. Returns an empty vector if
+/// `layout_id` is not canonical or if the file is missing or malformed.
+#[tracing::instrument(level = "debug", skip_all, fields(layout_id = %layout_id))]
+pub fn load_compile_attempts(layout_id: &str, cache_dir: &Path) -> Vec<CompileAttemptLog> {
+    if !is_canonical_layout_id(layout_id) {
+        return Vec::new();
+    }
+    let path = cache_dir.join(layout_id).join("compile_attempts.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 /// Returns true when every scalar field is present and every array field is a
@@ -1185,5 +1819,182 @@ mod tests {
         let lib = std::fs::read_to_string(crate_dir.join("src/lib.rs")).unwrap();
         assert!(lib.contains("mod optimus_guest;"));
         assert!(lib.contains("fn extract() {}"));
+    }
+
+    #[tokio::test]
+    async fn compile_detailed_preserves_source_stderr_and_attempts_on_invalid_code() {
+        struct InvalidCodeLlm {
+            code: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for InvalidCodeLlm {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                Ok((self.code.clone(), TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-invalid"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "a".repeat(64);
+        let graph = optimus_core::build_spatial_graph(Vec::new());
+        let invalid_code = "// not valid rust and missing extract entry point";
+        let llm = InvalidCodeLlm {
+            code: invalid_code.to_string(),
+        };
+        let cfg = CompilationConfig {
+            max_compile_retries: 1,
+            retry_backoff_ms: 0,
+            ..CompilationConfig::default()
+        };
+        let mut tracker = CostTracker::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let err = compile_extraction_logic_detailed(
+            &layout_id,
+            &graph,
+            None,
+            r#"{"invoice_number":"string"}"#,
+            dir.path(),
+            &cfg,
+            Some(&llm),
+            &mut tracker,
+            None,
+            None,
+            Some(&tx),
+        )
+        .await
+        .expect_err("invalid Rust code must fail compilation");
+
+        assert_eq!(err.last_source_code, invalid_code);
+        assert!(
+            err.last_stderr.contains("extract"),
+            "stderr: {}",
+            err.last_stderr
+        );
+        assert_eq!(err.attempts.len(), 1);
+        assert_eq!(err.attempts[0].phase, "compile");
+        assert!(!err.attempts[0].success);
+        assert_eq!(err.attempts[0].code_snapshot, invalid_code);
+        assert!(err.to_string().contains("Compilation failed"));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(matches!(
+            events.first(),
+            Some(CompileProgressEvent::CodeGenerated { code, model, .. })
+                if code == invalid_code && model == "mock-invalid"
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(CompileProgressEvent::CompileAttempt {
+                attempt: 1,
+                success: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn compile_detailed_offline_cost_limit_preserves_generated_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "b".repeat(64);
+        let graph = optimus_core::build_spatial_graph(Vec::new());
+        let cfg = CompilationConfig {
+            max_cost_per_layout_cents: 1,
+            ..CompilationConfig::default()
+        };
+        let mut tracker = CostTracker::default();
+        tracker.record(
+            &layout_id,
+            &TokenUsage {
+                estimated_cost_cents: 5,
+                ..Default::default()
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let err = compile_extraction_logic_detailed(
+            &layout_id,
+            &graph,
+            None,
+            r#"{"invoice_number":"string"}"#,
+            dir.path(),
+            &cfg,
+            None,
+            &mut tracker,
+            None,
+            None,
+            Some(&tx),
+        )
+        .await
+        .expect_err("over-budget compile must fail");
+
+        assert!(err.to_string().contains("Cost limit exceeded"), "{err}");
+        assert!(
+            err.last_source_code.contains("pub extern \"C\" fn extract"),
+            "offline generated code should be preserved: {}",
+            err.last_source_code
+        );
+        assert!(err.attempts.is_empty());
+
+        let ev = rx.try_recv().expect("CodeGenerated event expected");
+        assert!(matches!(
+            ev,
+            CompileProgressEvent::CodeGenerated { model, .. } if model == "offline"
+        ));
+    }
+
+    #[test]
+    fn compile_attempts_persist_and_load_rejects_non_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "d".repeat(64);
+        let artifact_dir = dir.path().join(&layout_id);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+
+        let attempts = vec![
+            CompileAttemptLog {
+                attempt: 1,
+                phase: "compile".into(),
+                duration_ms: 42,
+                success: true,
+                stderr: String::new(),
+                code_snapshot: "pub extern \"C\" fn extract() {}".into(),
+            },
+            CompileAttemptLog {
+                attempt: 1,
+                phase: "validation".into(),
+                duration_ms: 7,
+                success: true,
+                stderr: String::new(),
+                code_snapshot: "pub extern \"C\" fn extract() {}".into(),
+            },
+        ];
+
+        persist_compile_attempts(&artifact_dir, &attempts);
+        assert!(artifact_dir.join("compile_attempts.json").exists());
+
+        let loaded = load_compile_attempts(&layout_id, dir.path());
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].phase, "compile");
+        assert_eq!(loaded[0].duration_ms, 42);
+        assert_eq!(loaded[1].phase, "validation");
+
+        // Missing layout returns empty.
+        assert!(load_compile_attempts(&"e".repeat(64), dir.path()).is_empty());
+
+        // Non-canonical layout IDs must be rejected before joining into cache paths.
+        assert!(load_compile_attempts("../evil", dir.path()).is_empty());
+        assert!(load_compile_attempts("too_short", dir.path()).is_empty());
+        assert!(load_compile_attempts(&"A".repeat(64), dir.path()).is_empty());
     }
 }
