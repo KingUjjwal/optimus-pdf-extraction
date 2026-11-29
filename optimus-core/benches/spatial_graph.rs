@@ -2,10 +2,10 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use optimus_core::{
     build_spatial_graph, generate_ascii_grid_with_config, GridConfig, GridFormat, TextSpan,
 };
-use rand::Rng;
+use rand::RngExt;
 
 fn random_spans(n: usize) -> Vec<TextSpan> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let labels = [
         "INVOICE",
         "Invoice Number:",
@@ -19,8 +19,8 @@ fn random_spans(n: usize) -> Vec<TextSpan> {
     ];
     (0..n)
         .map(|i| {
-            let x0 = rng.gen_range(0.0..500.0);
-            let y0 = rng.gen_range(0.0..700.0);
+            let x0 = rng.random_range(0.0..500.0);
+            let y0 = rng.random_range(0.0..700.0);
             TextSpan {
                 text: if i < 9 {
                     labels[i].to_string()
@@ -29,8 +29,8 @@ fn random_spans(n: usize) -> Vec<TextSpan> {
                 },
                 x0,
                 y0,
-                x1: x0 + rng.gen_range(30.0..100.0),
-                y1: y0 + rng.gen_range(10.0..20.0),
+                x1: x0 + rng.random_range(30.0..100.0),
+                y1: y0 + rng.random_range(10.0..20.0),
                 page: None,
                 font_size: 0.0,
                 is_bold: false,

@@ -2,6 +2,7 @@
 name = "optimus-eval"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Deterministic quality eval for the Optimus extraction pipeline (field F1, KV precision/recall)"
 
 [dependencies]

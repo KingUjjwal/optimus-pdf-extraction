@@ -1,9 +1,10 @@
-use memmap2::Mmap;
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
+
+mod fs_util;
 
 pub mod classify;
 pub mod font_stats;
@@ -16,6 +17,7 @@ pub use classify::{
 pub use font_stats::{
     calculate_font_stats, compute_heading_tiers, font_size_rarity, is_likely_label, FontStats,
 };
+pub use fs_util::*;
 pub use text_quality::{
     analyze_text_quality, detect_encoding_issues, is_cid_garbage, is_garbage_text,
     span_has_strong_issue, TextQualityReport, OCR_REASON_NO_TEXT, OCR_REASON_SCANNED,
@@ -28,7 +30,6 @@ pub enum ExtractionError {
     PdfParseFailed(String),
     NoSpansFound,
     TempFileError(std::io::Error),
-    MmapError(std::io::Error),
 }
 
 impl fmt::Display for ExtractionError {
@@ -38,7 +39,6 @@ impl fmt::Display for ExtractionError {
             ExtractionError::PdfParseFailed(s) => write!(f, "Failed to parse PDF: {}", s),
             ExtractionError::NoSpansFound => write!(f, "No text spans found in document"),
             ExtractionError::TempFileError(e) => write!(f, "Temp file error: {}", e),
-            ExtractionError::MmapError(e) => write!(f, "Memory-map error: {}", e),
         }
     }
 }
@@ -48,7 +48,6 @@ impl std::error::Error for ExtractionError {
         match self {
             ExtractionError::PdfOpenFailed(e) => Some(e),
             ExtractionError::TempFileError(e) => Some(e),
-            ExtractionError::MmapError(e) => Some(e),
             _ => None,
         }
     }
@@ -120,14 +119,6 @@ impl RTreeObject for RTreeSpan {
     fn envelope(&self) -> Self::Envelope {
         self.envelope
     }
-}
-
-/// Ingests a PDF file using memory-mapping
-#[tracing::instrument(level = "debug", skip_all)]
-pub fn ingest_pdf<P: AsRef<Path>>(path: P) -> Result<Mmap> {
-    let file = File::open(path).map_err(ExtractionError::PdfOpenFailed)?;
-    let mmap = unsafe { Mmap::map(&file).map_err(ExtractionError::MmapError)? };
-    Ok(mmap)
 }
 
 /// Vertical gap inserted between stacked pages: the next page's top sits this
@@ -207,7 +198,7 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
                 }
             }
             if spans.is_empty() {
-                log::warn!("pdf_oxide returned 0 spans for {:?}", path.as_ref());
+                tracing::warn!("pdf_oxide returned 0 spans for {:?}", path.as_ref());
                 #[cfg(test)]
                 return Ok(get_mock_spans());
                 #[cfg(not(test))]
@@ -216,7 +207,7 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
             Ok(spans)
         }
         Err(e) => {
-            log::warn!("pdf_oxide failed to open {:?}: {}", path.as_ref(), e);
+            tracing::warn!("pdf_oxide failed to open {:?}: {}", path.as_ref(), e);
             #[cfg(test)]
             return Ok(get_mock_spans());
             #[cfg(not(test))]
@@ -245,7 +236,7 @@ pub fn extract_spans_with_quality<P: AsRef<Path>>(
     let spans = extract_spans(&path)?;
     let report = analyze_text_quality(&spans);
     if report.has_encoding_issues {
-        log::warn!(
+        tracing::warn!(
             "text-quality: {} page(s) flagged for OCR on {:?}: {:?}",
             report.pages_needing_ocr.len(),
             path.as_ref(),

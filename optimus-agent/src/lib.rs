@@ -133,6 +133,11 @@ pub fn compile_extraction_logic(
 /// Returns true if a cached layout's manifest exists and matches the current CACHE_VERSION.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn manifest_cache_current(layout_id: &str, cache_dir: &Path) -> bool {
+    // Ids are joined into a path here; reject non-canonical ids the same way
+    // `LayoutDb` does even though the current callers only pass BLAKE3 hashes.
+    if !crate::compiler::is_canonical_layout_id(layout_id) {
+        return false;
+    }
     let manifest_path = cache_dir.join(layout_id).join("manifest.json");
     match std::fs::read_to_string(&manifest_path) {
         Ok(s) => serde_json::from_str::<crate::compiler::LayoutManifest>(&s)
@@ -140,6 +145,49 @@ pub fn manifest_cache_current(layout_id: &str, cache_dir: &Path) -> bool {
             .unwrap_or(false),
         Err(_) => false,
     }
+}
+
+/// True when a manifest's JSON binding matches these exact bytes.
+///
+/// `wasm_blake3` absent means the manifest predates the binding and is accepted
+/// (legacy); a present but non-string value is malformed and rejected; a present
+/// string must match. Anything that is not a JSON object is rejected.
+pub fn manifest_json_wasm_matches(manifest_json: &str, wasm_bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(manifest_json) else {
+        return false;
+    };
+    if !value.is_object() {
+        return false;
+    }
+    match value.get("wasm_blake3") {
+        // Legacy manifests predate the hash and cannot prove a mismatch.
+        None => true,
+        Some(serde_json::Value::String(expected)) => {
+            expected.as_str() == blake3::hash(wasm_bytes).to_hex().to_string()
+        }
+        // A malformed hash is a failed binding, not a legacy manifest.
+        Some(_) => false,
+    }
+}
+
+/// True when the cached manifest belongs to these exact bytes.
+///
+/// Reads `{cache_dir}/{layout_id}/manifest.json` once and defers to
+/// [`manifest_json_wasm_matches`]. Manifests written before `wasm_blake3`
+/// existed are accepted (legacy); a present hash must match. Missing/unreadable
+/// manifests and non-canonical ids return false.
+#[tracing::instrument(level = "debug", skip_all, fields(layout_id = %layout_id))]
+pub fn manifest_wasm_matches(layout_id: &str, cache_dir: &Path, wasm_bytes: &[u8]) -> bool {
+    // Ids are joined into a path here, so apply the same guard as every other
+    // cache path: `../evil` must never reach the filesystem.
+    if !crate::compiler::is_canonical_layout_id(layout_id) {
+        return false;
+    }
+    let manifest_path = cache_dir.join(layout_id).join("manifest.json");
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    manifest_json_wasm_matches(&raw, wasm_bytes)
 }
 
 #[cfg(test)]
@@ -189,5 +237,86 @@ mod tests {
         let shown = display_id(&multibyte);
         assert_eq!(shown.chars().count(), 16);
         assert!(multibyte.starts_with(shown));
+    }
+
+    fn write_manifest(cache_dir: &Path, layout_id: &str, json: &str) {
+        let dir = cache_dir.join(layout_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), json).unwrap();
+    }
+
+    #[test]
+    fn manifest_wasm_matches_accepts_legacy_manifest_without_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "a".repeat(64);
+        write_manifest(dir.path(), &layout_id, r#"{"cache_version":5}"#);
+        assert!(manifest_wasm_matches(&layout_id, dir.path(), b"any bytes"));
+    }
+
+    #[test]
+    fn manifest_json_wasm_matches_is_fail_closed() {
+        let wasm = b"\0asm\x01\0\0\0";
+        let hash = blake3::hash(wasm).to_hex().to_string();
+
+        // Legacy: a JSON object without the key cannot prove a mismatch.
+        assert!(manifest_json_wasm_matches(r#"{"cache_version":6}"#, wasm));
+        // A malformed hash is a failed binding, not a legacy manifest.
+        assert!(!manifest_json_wasm_matches(r#"{"wasm_blake3":123}"#, wasm));
+        assert!(!manifest_json_wasm_matches(r#"{"wasm_blake3":null}"#, wasm));
+        // Anything that is not a JSON object is rejected, parsable or not.
+        assert!(!manifest_json_wasm_matches("[]", wasm));
+        assert!(!manifest_json_wasm_matches("null", wasm));
+        assert!(!manifest_json_wasm_matches("\"manifest\"", wasm));
+        assert!(!manifest_json_wasm_matches("not json", wasm));
+
+        // A real hash must match exactly.
+        assert!(manifest_json_wasm_matches(
+            &format!(r#"{{"wasm_blake3":"{hash}"}}"#),
+            wasm
+        ));
+        assert!(!manifest_json_wasm_matches(
+            &format!(r#"{{"wasm_blake3":"{}"}}"#, "0".repeat(64)),
+            wasm
+        ));
+    }
+
+    #[test]
+    fn manifest_wasm_matches_detects_byte_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "b".repeat(64);
+        let wasm = b"\0asm\x01\0\0\0";
+        let hash = blake3::hash(wasm).to_hex().to_string();
+        write_manifest(
+            dir.path(),
+            &layout_id,
+            &format!(r#"{{"cache_version":5,"wasm_blake3":"{hash}"}}"#),
+        );
+
+        assert!(manifest_wasm_matches(&layout_id, dir.path(), wasm));
+        assert!(!manifest_wasm_matches(
+            &layout_id,
+            dir.path(),
+            b"\0asm\x01\0\0\0\xff"
+        ));
+    }
+
+    #[test]
+    fn manifest_wasm_matches_rejects_invalid_id_and_missing_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!manifest_wasm_matches("../evil", dir.path(), b"any bytes"));
+        assert!(!manifest_wasm_matches(
+            &"c".repeat(64),
+            dir.path(),
+            b"any bytes"
+        ));
+
+        // An unparsable manifest is a mismatch, not a legacy pass.
+        let layout_id = "d".repeat(64);
+        write_manifest(dir.path(), &layout_id, "not json");
+        assert!(!manifest_wasm_matches(&layout_id, dir.path(), b"any bytes"));
+
+        // A parsable but non-object manifest is rejected too (fail-closed).
+        write_manifest(dir.path(), &layout_id, "[]");
+        assert!(!manifest_wasm_matches(&layout_id, dir.path(), b"any bytes"));
     }
 }

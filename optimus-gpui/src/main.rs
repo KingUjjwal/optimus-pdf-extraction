@@ -24,7 +24,6 @@ use optimus_gpui::{
     clamp_temperature, clamp_tokens, csv_document, export_file_name, format_bytes, pretty_json,
     push_recent, record_cell, record_headers, schema_diff_summary, short_id,
 };
-use optimus_router::LayoutDb;
 use optimus_runtime::WasmHost;
 
 use pipeline::{
@@ -329,17 +328,6 @@ impl OptimusApp {
             self.log(format!("Refusing to delete invalid layout id {id:?}"));
             cx.notify();
             return;
-        }
-        if let Ok(db) = LayoutDb::open(&self.cache_dir) {
-            if let Err(error) = db.remove(id) {
-                self.status = "Delete cache entry failed".into();
-                self.status_kind = StatusKind::Error;
-                self.log(format!(
-                    "ERROR: failed removing layout {id} from DB: {error}"
-                ));
-                cx.notify();
-                return;
-            }
         }
         if let Err(error) = std::fs::remove_dir_all(self.cache_dir.join(id)) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -1334,10 +1322,13 @@ impl OptimusApp {
 
         let layout_id = self.layout_id.clone();
         let cache_dir = self.cache_dir.clone();
+        let flat_graph = self.flat_graph.clone();
         let host = Arc::clone(&self.wasm_host);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { extract(&layout_id, &cache_dir, &host) })
+                .background_spawn(
+                    async move { extract(&layout_id, &cache_dir, &host, &flat_graph) },
+                )
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy = false;
@@ -1482,7 +1473,7 @@ fn self_test(path: &Path) -> Result<(), String> {
     );
 
     let host = WasmHost::new();
-    let record = extract(&ingested.layout_id, &cache_dir, &host)?;
+    let record = extract(&ingested.layout_id, &cache_dir, &host, &ingested.flat_graph)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&record).unwrap_or_default()

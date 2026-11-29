@@ -9,6 +9,17 @@ members = [
     "optimus-eval",
     "optimus-gpui",
 ]
+# Bare `cargo check` / `clippy` / `test` skip the ~530-crate GPUI stack.
+# `--workspace` (and `-p optimus-gpui`) still includes the desktop app.
+default-members = [
+    "optimus-core",
+    "optimus-guest",
+    "optimus-router",
+    "optimus-agent",
+    "optimus-runtime",
+    "optimus-cli",
+    "optimus-eval",
+]
 # Detached libFuzzer crate (nightly-only); `src-tauri` is the retired Tauri
 # shell kept for reference and is no longer part of the workspace.
 exclude = ["fuzz", "legacy/src-tauri"]
@@ -17,7 +28,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-# wasmtime 49 requires 1.96; keep this in sync with rust-toolchain.toml.
+# MSRV floor: wasmtime 49 requires 1.96. Every member opts in with
+# `rust-version.workspace = true` so clippy's `msrv` lint and Cargo's resolver
+# see it. `rust-toolchain.toml` tracks stable, not this floor.
 rust-version = "1.96"
 
 [workspace.dependencies]
@@ -25,50 +38,87 @@ rust-version = "1.96"
 optimus-core = { path = "optimus-core" }
 optimus-router = { path = "optimus-router" }
 optimus-agent = { path = "optimus-agent" }
-optimus-runtime = { path = "optimus-runtime" }
-optimus-guest = { path = "optimus-guest" }
+# `default-features = false` here keeps Arrow out of `optimus-gpui`; the CLI
+# opts back in with `features = ["arrow"]`, while `cargo test -p optimus-runtime`
+# still compiles against its own `default = ["arrow"]`.
+optimus-runtime = { path = "optimus-runtime", default-features = false }
 
 # Shared third-party deps (single source of truth; prevents version drift)
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
-thiserror = "1.0"
-log = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1.35", features = ["full"] }
+# `full` also pulled unused fs/io-std/signal + tokio/parking_lot. reqwest adds
+# tokio/net + tokio/time itself, and native-tls adds tokio/io-util.
+tokio = { version = "1.35", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "process",
+    "net",
+    "io-util",
+] }
 # Use the platform TLS stack (schannel/OpenSSL) instead of reqwest's default
 # rustls + aws-lc-rs, which drags in a large C build (aws-lc-sys).
+# `charset` (LLM APIs are UTF-8 JSON) and `system-proxy` (OS-level proxy
+# auto-detection) are opt-in features we do not need.
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "native-tls",
     "http2",
-    "charset",
-    "system-proxy",
 ] }
 async-trait = "0.1"
 chrono = "0.4"
 toml = "0.8"
-wasmtime = "49.0"
-rstar = { version = "0.12", features = ["serde"] }
+# Minimal runtime + Cranelift JIT. `anyhow` is required to convert
+# `wasmtime::Error` into `anyhow::Error` via `?`. `wat`, `component-model`,
+# `gc*`, `cache`, `debug*`, `profiling`, `threads` and `stack-switching` are
+# unused and each pulls tens of crates.
+wasmtime = { version = "49.0", default-features = false, features = [
+    "anyhow",
+    "cranelift",
+    "parallel-compilation",
+    "runtime",
+    "std",
+] }
+rstar = "0.12"
 blake3 = "1.5"
 regex = "1.12"
-sled = "0.34"
-memmap2 = "0.9"
 tempfile = "3"
 rayon = "1.8"
-parking_lot = "0.12"
-arrow = { version = "60.0", features = ["ipc"] }
+# Arrow is split per sub-crate: the runtime only builds `arrow-array` +
+# `arrow-schema` (behind its `arrow` feature) and the CLI adds `arrow-ipc`.
+arrow-array = "60.0"
+arrow-schema = "60.0"
+arrow-ipc = { version = "60.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
-notify = "6.1"
+# 8.x is already in the graph via gpui-kit; 6.x pulled a duplicate windows-sys.
+notify = "8"
 ctrlc = "3.4"
-criterion = { version = "0.5", features = ["html_reports"] }
-rand = "0.8"
-proptest = "1.4"
+# `plotters` (default) is unused and only slows `--all-targets` clippy/bench
+# builds; `cargo_bench_support` keeps `cargo bench` working.
+criterion = { version = "0.5", default-features = false, features = [
+    "cargo_bench_support",
+] }
+# 0.10 matches lopdf 0.45; 0.8 was only used by the three benchmarks.
+rand = "0.10"
+# `fork`/`timeout`/`bit-set` are unused by the `proptest!` blocks in
+# `optimus-core` and pull rusty-fork, wait-timeout, bit-set and bit-vec.
+proptest = { version = "1.4", default-features = false, features = ["std"] }
 
 # Release binaries are the shipped artifact; optimize hard for runtime speed.
-# (Dev/test profiles are intentionally left at cargo defaults for a fast loop.)
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Dev/test: keep workspace file:line in panics, but drop third-party debuginfo.
+# To step-debug dependency internals, temporarily remove the package override
+# below (a plain `CARGO_PROFILE_DEV_DEBUG=2` will not, the override wins).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

@@ -1,3 +1,10 @@
+//! WASM extraction-module compilation: codegen, temp crate, cargo build,
+//! validation/fix loop, and the atomic artifact publish.
+//!
+//! Staging-file permissions and stale `.tmp*` sweeping are delegated to
+//! `optimus_core::fs_util` (`staging_tempfile` / `sweep_stale_temp_files`) so
+//! the compiler and the router's `LayoutDb::store` share one implementation.
+
 use crate::codegen;
 use crate::config::{CompilationConfig, CostTracker, TokenUsage};
 use crate::llm::LlmProvider;
@@ -13,9 +20,10 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// Per-layout async lock. The temp crate/target paths are namespaced by
-/// `layout_id`, so two *different* layouts can compile concurrently; only
-/// re-entrant compiles of the same layout need serializing. (The old global
-/// lock serialized every compile behind every LLM fix call in a batch.)
+/// `layout_id`, so re-entrant compiles of the same layout must serialize; the
+/// names only stop concurrent layouts from clobbering each other's artifacts —
+/// cargo's exclusive target-dir lock still serializes their build phase. (The
+/// old global lock serialized every compile behind every LLM fix call.)
 fn layout_compile_lock(layout_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -26,10 +34,141 @@ fn layout_compile_lock(layout_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+// Cross-process compile serialization for one layout.
+//
+// `layout_compile_lock` only serializes tasks inside this process; the CLI and
+// the desktop app could otherwise compile the *same* layout at the same time
+// and interleave the layout-keyed scratch crate / `.wasm` paths. The advisory
+// `{cache_dir}/{layout_id}.lock` file lock closes that gap.
+//
+// The lock is per-layout, but that only prevents artifact clobbering: every
+// layout shares one `CARGO_TARGET_DIR`, and cargo holds an exclusive lock on it,
+// so the build phase is serialized across layouts anyway (codegen and LLM calls
+// can still overlap).
+//
+// `.lock` files are never deleted by the compiler: unlinking one while another
+// process waits would hand out two locks for the same layout. A 0-byte `.lock`
+// per compiled layout therefore remains until `cache clear`; that is harmless
+// and no cache listing surfaces it. A whole-cache clear *can* unlink a held lock
+// (Windows and POSIX both allow it); that is accepted because the cache is being
+// destroyed anyway, artifacts included.
+//
+// `COMPILE_LOCK_TIMEOUT` bounds how long a compile waits for another process
+// before failing instead of hanging the caller (desktop UI or a CLI run). The
+// budget must comfortably exceed a legitimate holder: one logical LLM call can
+// spend 3x180 s and a compile can make several of them plus cargo builds.
+const COMPILE_LOCK_TIMEOUT: Duration = Duration::from_secs(1800);
+const COMPILE_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const COMPILE_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Path of the advisory cross-process compile lock: `{cache_dir}/{layout_id}.lock`.
+///
+/// Validates the id before joining it into a cache path (the same guard covers
+/// every other compiler-owned path), so `../evil` or a truncated id can never
+/// escape the cache dir.
+fn compile_lock_path(cache_dir: &Path, layout_id: &str) -> Result<PathBuf> {
+    if !is_canonical_layout_id(layout_id) {
+        return Err(anyhow!("invalid layout id: {}", layout_id));
+    }
+    Ok(cache_dir.join(format!("{}.lock", layout_id)))
+}
+
+/// True when the OS/filesystem reports that advisory locking is not supported
+/// (some network and FUSE mounts). Those failures degrade to compiling without
+/// the cross-process lock instead of failing every compile on such a cache dir.
+fn lock_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // ENOLCK / ENOSYS / EOPNOTSUPP errno tables. Only Linux/Android and
+        // Darwin are listed because their numbers differ from the BSDs; other
+        // Unixes fall back to `ErrorKind::Unsupported` above and fail closed
+        // (an unsupported-lock error there fails the compile instead of
+        // silently skipping the lock).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let unsupported: &[i32] = &[37, 38, 95];
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let unsupported: &[i32] = &[77, 78, 102];
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        let unsupported: &[i32] = &[];
+        matches!(e.raw_os_error(), Some(raw) if unsupported.contains(&raw))
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SUPPORTED
+        e.raw_os_error() == Some(50)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Acquires the advisory cross-process compile lock at `lock_path`.
+///
+/// The lock file is created on demand and **never deleted**: unlinking it while
+/// another process waits would hand out two locks on two different inodes. It
+/// leaves no visible cache entry because every cache scan filters `*.wasm`
+/// files and layout directories.
+///
+/// Contention (`TryLockError::WouldBlock`) is retried with async backoff
+/// (25 ms doubling, capped at 500 ms) so a waiting compile parks its task
+/// instead of blocking a runtime worker. `Ok(None)` means `timeout` expired and
+/// another process is still compiling this layout. Filesystems without advisory
+/// locking are logged and treated as "no lock" rather than failing the compile.
+async fn acquire_compile_lock_file(
+    lock_path: &Path,
+    timeout: Duration,
+) -> std::io::Result<Option<fs::File>> {
+    // `.write(true)` is required: locking a file opened read-only (or only for
+    // append) is undefined / fails on Windows. Never truncate: the file is a
+    // lock marker, not content, and another process may already hold it.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut backoff = COMPILE_LOCK_INITIAL_BACKOFF;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(COMPILE_LOCK_MAX_BACKOFF);
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                if lock_unsupported(&e) {
+                    tracing::warn!(
+                        "advisory lock unsupported for {:?} ({}); compiling without cross-process serialization",
+                        lock_path,
+                        e
+                    );
+                    return Ok(Some(file));
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// Builds a `cargo build --target wasm32-unknown-unknown --release` command for
 /// the generated temp crate, sharing a workspace-wide wasm target dir so the
 /// guest stdlib/std artifacts are reused across compiles instead of rebuilt
-/// from scratch for every layout.
+/// from scratch for every layout. The sharing does not buy parallelism: cargo
+/// holds an exclusive lock on the target dir, so the build phase of concurrent
+/// layouts is serialized there.
 fn cargo_wasm_build(temp_crate_dir: &Path, wasm_target_dir: &Path) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
@@ -61,7 +200,7 @@ fn temp_crate_name(layout_id: &str) -> String {
 /// Canonical layout ids are 64 lowercase hex chars (BLAKE3). The compiler joins
 /// the id into cache paths and deletes stale artifacts there, so an arbitrary id
 /// must never reach this module.
-fn is_canonical_layout_id(id: &str) -> bool {
+pub(crate) fn is_canonical_layout_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -279,8 +418,9 @@ fn make_failure(
 /// Bumped whenever the embedded guest stdlib or generated-module contract
 /// changes. Cached WASM built from an older guest must be recompiled instead of
 /// served. v4 changed the multi-page coordinate space and `_confidence` JSON;
-/// v5 adds `table_rows_below` with footer/cell-assignment guards.
-pub const CACHE_VERSION: u32 = 5;
+/// v5 adds `table_rows_below` with footer/cell-assignment guards; v6 binds
+/// `manifest.json` to the exact `.wasm` bytes via `wasm_blake3`.
+pub const CACHE_VERSION: u32 = 6;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`
@@ -312,8 +452,8 @@ static __OPTIMUS_KEEP_FREE_BUF: unsafe extern "C" fn(*mut u8, usize) = optimus_g
 /// They are written unconditionally (not only when missing): a temp crate left
 /// behind by a crash/kill — or by an older app version with a stale guest
 /// stdlib/manifest — used to poison every later compile for that layout.
-/// The per-layout compile lock plus `TempArtifactGuard` keep concurrent/repeat
-/// compiles safe.
+/// The per-layout compile locks (in-process mutex + cross-process `.lock` file)
+/// plus `TempArtifactGuard` keep concurrent/repeat compiles safe.
 fn prepare_temp_crate(temp_crate_dir: &Path, layout_id: &str) -> Result<()> {
     let src_dir = temp_crate_dir.join("src");
     fs::create_dir_all(&src_dir)?;
@@ -435,21 +575,27 @@ pub async fn compile_extraction_logic_detailed(
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
     progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
 ) -> std::result::Result<CompilationResult, CompilationFailure> {
-    // Serialize only re-entrant compiles of the *same* layout. Different layouts
-    // use different temp dirs; cargo's own target-dir lock handles cross-layout
-    // concurrency on the shared wasm target dir.
+    // Validate *before* the per-layout mutex: a non-canonical id must never
+    // insert a permanent entry into the process-local lock map. This is also the
+    // single layout-id guard for every cache path the compiler writes.
+    let lock_path = match compile_lock_path(cache_dir, layout_id) {
+        Ok(path) => path,
+        Err(e) => {
+            return Err(make_failure(
+                e.to_string(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+            ));
+        }
+    };
+    // Serialize only re-entrant compiles of the *same* layout inside this
+    // process. Different layouts use different scratch dirs, but cargo's own
+    // exclusive target-dir lock still serializes their build phase.
     let _compile_guard = layout_compile_lock(layout_id).lock_owned().await;
     let mut attempts: Vec<CompileAttemptLog> = Vec::new();
     let mut last_stderr = String::new();
 
-    if !is_canonical_layout_id(layout_id) {
-        return Err(make_failure(
-            format!("invalid layout id: {}", layout_id),
-            String::new(),
-            last_stderr,
-            attempts,
-        ));
-    }
     if let Err(e) = fs::create_dir_all(cache_dir) {
         return Err(make_failure(
             e.to_string(),
@@ -458,6 +604,41 @@ pub async fn compile_extraction_logic_detailed(
             attempts,
         ));
     }
+    // Crash litter from atomic publishes (`.tmp*` staging files) accumulates in
+    // the cache root; sweep it once per compile. No lock is needed: the
+    // `STALE_TEMP_MAX_AGE` age gate protects other layouts' in-flight staging
+    // files, and concurrent sweeps only race on `remove_file` errors, which are
+    // ignored. The per-layout artifact dir is cleared by
+    // `clear_stale_artifacts`, so one scan of the root is enough.
+    optimus_core::sweep_stale_temp_files(cache_dir, optimus_core::STALE_TEMP_MAX_AGE);
+    // Serializes this layout against other *processes* (CLI vs desktop app) that
+    // would otherwise share the layout-keyed scratch crate and artifact paths.
+    // Declared before `TempArtifactGuard`, so reverse drop order releases the
+    // file lock only after the temp crate/artifacts are cleaned up.
+    let _cross_process_guard =
+        match acquire_compile_lock_file(&lock_path, COMPILE_LOCK_TIMEOUT).await {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                return Err(make_failure(
+                    format!(
+                        "timed out waiting for lock {} (another process is compiling layout {})",
+                        lock_path.display(),
+                        crate::display_id(layout_id)
+                    ),
+                    String::new(),
+                    last_stderr,
+                    attempts,
+                ));
+            }
+            Err(e) => {
+                return Err(make_failure(
+                    format!("failed to lock {}: {}", lock_path.display(), e),
+                    String::new(),
+                    last_stderr,
+                    attempts,
+                ));
+            }
+        };
     // A requested compile supersedes any previous artifact for this layout.
     clear_stale_artifacts(cache_dir, layout_id);
     let wasm_target_dir = cache_dir.join("wasm_target");
@@ -1352,7 +1533,7 @@ pub async fn compile_extraction_logic_detailed(
 
     // Persist artifacts
     let final_wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    if let Err(e) = fs::write(&final_wasm_path, &wasm_bytes) {
+    if let Err(e) = persist_bytes_atomically(cache_dir, &final_wasm_path, &wasm_bytes) {
         return Err(make_failure(
             e.to_string(),
             rust_code,
@@ -1365,8 +1546,11 @@ pub async fn compile_extraction_logic_detailed(
     if let Err(e) = fs::create_dir_all(&artifact_dir) {
         tracing::warn!("Failed to create artifact dir {:?}: {}", artifact_dir, e);
     }
-    if let Err(e) = fs::write(artifact_dir.join("source.rs"), &rust_code) {
-        tracing::warn!("Failed to write source.rs to {:?}: {}", artifact_dir, e);
+    // Atomic like the other artifacts: a torn `source.rs` would be shown (and
+    // copied) by the Code & Compiler tab as if it were the compiled source.
+    let source_path = artifact_dir.join("source.rs");
+    if let Err(e) = persist_bytes_atomically(&artifact_dir, &source_path, rust_code.as_bytes()) {
+        tracing::warn!("Failed to write source.rs to {:?}: {}", source_path, e);
     }
 
     let manifest = LayoutManifest {
@@ -1381,10 +1565,25 @@ pub async fn compile_extraction_logic_detailed(
         created_at: chrono::Utc::now().to_rfc3339(),
         cache_version: CACHE_VERSION,
     };
-    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
-        if let Err(e) = fs::write(artifact_dir.join("manifest.json"), json) {
-            tracing::warn!("Failed to write manifest.json to {:?}: {}", artifact_dir, e);
+    let manifest_path = artifact_dir.join("manifest.json");
+    match manifest_json(&manifest, &wasm_bytes) {
+        Some(json) => {
+            // The manifest is the cache-validity gate: publish it atomically so a
+            // torn write cannot strand a valid `.wasm` behind an unparsable
+            // manifest and force an LLM recompile on every run.
+            if let Err(e) = persist_bytes_atomically(&artifact_dir, &manifest_path, json.as_bytes())
+            {
+                tracing::warn!(
+                    "Failed to write manifest.json to {:?}: {}",
+                    manifest_path,
+                    e
+                );
+            }
         }
+        None => tracing::warn!(
+            "Failed to serialize manifest.json for layout {}",
+            crate::display_id(layout_id)
+        ),
     }
     persist_compile_attempts(&artifact_dir, &attempts);
 
@@ -1406,14 +1605,71 @@ pub async fn compile_extraction_logic_detailed(
     })
 }
 
+/// Atomically publishes `bytes` at `dest`. The bytes are staged in a temp file
+/// inside `stage_dir` (same directory/volume, so `persist` is a rename) and
+/// flushed with `sync_all` first, so an interrupted compile can never leave a
+/// truncated artifact that a reader would happily load and fail on.
+///
+/// The staging file comes from [`optimus_core::staging_tempfile`] (umask-honoring
+/// mode on Unix) and its `.tmp*` litter is swept by
+/// [`optimus_core::sweep_stale_temp_files`], matching the router's
+/// `LayoutDb::store`.
+fn persist_bytes_atomically(stage_dir: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    fs::create_dir_all(stage_dir)?;
+    let mut tmp = optimus_core::staging_tempfile(stage_dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    // Same Windows replace race as `optimus_router::LayoutDb::store`: concurrent
+    // compiles of one layout must not fail on a transient ERROR_ACCESS_DENIED.
+    let mut delay = std::time::Duration::from_millis(2);
+    for _ in 0..5 {
+        match tmp.persist(dest) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                tmp = e.file;
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+    tmp.persist(dest).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Serializes `manifest` and binds it to the exact WASM bytes it describes.
+///
+/// `wasm_blake3` is inserted into the JSON only, never into [`LayoutManifest`]
+/// itself: the struct is built by other crates and must keep its shape, while
+/// serde ignores the extra key when deserializing the manifest back. Consumers
+/// use the hash to reject a manifest that outlived the `.wasm` it was written
+/// for (e.g. a failed recompile left the old pair in place).
+///
+/// The key must stay absent from `LayoutManifest`: a struct field of the same
+/// name would be silently overwritten by the insert below (the round-trip test
+/// pins that the struct does not own it).
+fn manifest_json(manifest: &LayoutManifest, wasm_bytes: &[u8]) -> Option<String> {
+    let mut value = serde_json::to_value(manifest).ok()?;
+    // `as_object_mut` instead of `value["…"] =`: indexing panics if the manifest
+    // ever serializes to a non-object, whereas `?` returns `None` and the caller
+    // logs a warning.
+    let obj = value.as_object_mut()?;
+    obj.insert(
+        "wasm_blake3".into(),
+        serde_json::json!(blake3::hash(wasm_bytes).to_hex().to_string()),
+    );
+    serde_json::to_string_pretty(&value).ok()
+}
+
 fn persist_compile_attempts(artifact_dir: &Path, attempts: &[CompileAttemptLog]) {
     if let Ok(json) = serde_json::to_string_pretty(attempts) {
-        if let Err(e) = fs::write(artifact_dir.join("compile_attempts.json"), json) {
-            tracing::warn!(
-                "Failed to write compile_attempts.json to {:?}: {}",
-                artifact_dir,
-                e
-            );
+        // Atomic so a torn write cannot silently parse as "no attempts" and blank
+        // the Compiler Log for a layout that did compile.
+        let path = artifact_dir.join("compile_attempts.json");
+        if let Err(e) = persist_bytes_atomically(artifact_dir, &path, json.as_bytes()) {
+            tracing::warn!("Failed to write compile_attempts.json to {:?}: {}", path, e);
         }
     }
 }
@@ -1788,6 +2044,138 @@ mod tests {
 
         assert!(!wasm.exists());
         assert!(!artifact_dir.exists());
+    }
+
+    #[test]
+    fn persist_bytes_atomically_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("artifact.wasm");
+
+        persist_bytes_atomically(dir.path(), &dest, b"hello").expect("atomic publish");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["artifact.wasm".to_string()],
+            "the staging file must be renamed into place, not left behind"
+        );
+    }
+
+    /// The advisory file lock is what serializes CLI + desktop compiles of one
+    /// layout. Drive it through the production helper: a held lock starves the
+    /// other handle until its timeout expires, and dropping the holder hands the
+    /// lock over. No second process is needed — both `flock` (Unix) and
+    /// `LockFileEx` (Windows) conflict across handles.
+    #[tokio::test]
+    #[cfg(any(unix, windows))]
+    async fn cross_process_lock_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "f".repeat(64);
+        let lock_path = compile_lock_path(dir.path(), &layout_id).unwrap();
+        let expected_name = format!("{}.lock", layout_id);
+        assert_eq!(
+            lock_path.file_name().and_then(|n| n.to_str()),
+            Some(expected_name.as_str())
+        );
+
+        let holder = acquire_compile_lock_file(&lock_path, Duration::from_secs(60))
+            .await
+            .expect("holder acquisition must not error")
+            .expect("uncontended lock must be granted");
+
+        // Real (not paused) 50 ms budget: the waiter must give up instead of
+        // hanging the task or blocking a worker thread.
+        let contended = acquire_compile_lock_file(&lock_path, Duration::from_millis(50))
+            .await
+            .expect("contention must be reported as a timeout, not an error");
+        assert!(
+            contended.is_none(),
+            "second compile must time out while the first holds the lock"
+        );
+
+        drop(holder);
+        let handed_over = acquire_compile_lock_file(&lock_path, Duration::from_secs(5))
+            .await
+            .expect("handover must not error")
+            .expect("lock must be granted once the holder drops");
+        drop(handed_over);
+    }
+
+    #[test]
+    fn compile_lock_path_rejects_non_canonical_id() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(compile_lock_path(dir.path(), "../evil").is_err());
+        assert!(compile_lock_path(dir.path(), "short").is_err());
+        assert!(compile_lock_path(dir.path(), &"A".repeat(64)).is_err());
+        // Canonical ids map to `{cache_dir}/{id}.lock`; no path traversal.
+        let ok = compile_lock_path(dir.path(), &"a".repeat(64)).unwrap();
+        assert_eq!(ok.parent(), Some(dir.path()));
+    }
+
+    #[test]
+    fn manifest_json_binds_wasm_hash_and_round_trips() {
+        let manifest = LayoutManifest {
+            layout_id: "e".repeat(64),
+            schema: r#"{"invoice_number":"string"}"#.into(),
+            flat_graph: String::new(),
+            model: "offline".into(),
+            compile_attempts: 1,
+            extraction_attempts: 0,
+            llm_fix_count: 0,
+            token_usage: TokenUsage::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            cache_version: CACHE_VERSION,
+        };
+        let wasm = b"\0asm\x01\0\0\0";
+        let json = manifest_json(&manifest, wasm).expect("manifest serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let hash = value["wasm_blake3"].as_str().expect("wasm_blake3 string");
+        assert_eq!(hash.len(), 64, "blake3 hex must be 64 chars: {hash}");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "blake3 hex must be lowercase: {hash}"
+        );
+        assert_eq!(hash, blake3::hash(wasm).to_hex().to_string());
+
+        // The object must be exactly the manifest's own keys plus `wasm_blake3`.
+        // `LayoutManifest` must not already own that key: `manifest_json` inserts
+        // it unconditionally, so a future field of that name would be overwritten.
+        let manifest_keys: std::collections::BTreeSet<String> = serde_json::to_value(&manifest)
+            .unwrap()
+            .as_object()
+            .expect("manifest serializes to an object")
+            .keys()
+            .cloned()
+            .collect();
+        let actual_keys: std::collections::BTreeSet<String> = value
+            .as_object()
+            .expect("manifest JSON is an object")
+            .keys()
+            .cloned()
+            .collect();
+        assert!(
+            !manifest_keys.contains("wasm_blake3"),
+            "LayoutManifest must not own wasm_blake3; the JSON insert would overwrite it"
+        );
+        let mut expected_keys = manifest_keys.clone();
+        expected_keys.insert("wasm_blake3".into());
+        assert_eq!(actual_keys, expected_keys);
+        assert_eq!(
+            actual_keys.len(),
+            manifest_keys.len() + 1,
+            "manifest JSON must have exactly one extra key"
+        );
+
+        // The key is JSON-only: `LayoutManifest` still deserializes unchanged.
+        let parsed: LayoutManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.layout_id, manifest.layout_id);
+        assert_eq!(parsed.cache_version, CACHE_VERSION);
     }
 
     #[test]

@@ -43,6 +43,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # rustup bundles LLD; putting it on PATH avoids hardcoding a developer path.
+      - name: Fast Windows linker
+        shell: pwsh
+        run: |
+          $lld = Join-Path (rustc --print sysroot) 'lib\rrustlib\x86_64-pc-windows-msvc\bin\gcc-ld'
+          Add-Content -Path $env:GITHUB_PATH -Value $lld
+          Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe'
       - name: Check
         run: cargo check -p optimus-gpui --all-targets
       - name: Test
@@ -67,6 +74,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      # Non-blocking while the lopdf advisory (RUSTSEC-2026-0187) is tracked.
+      # RUSTSEC-2026-0187 (lopdf) is patched as of lopdf 0.42; the ignore keeps
+      # older locks green. cargo-audit fails on vulnerabilities; unmaintained/
+      # unsound advisories are warnings.
       - name: Audit
-        run: cargo audit || true
+        run: cargo audit --ignore RUSTSEC-2026-0187

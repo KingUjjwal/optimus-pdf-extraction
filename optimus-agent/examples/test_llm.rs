@@ -1,8 +1,37 @@
 use optimus_agent::{create_provider, OptimusConfig};
 
+/// Minimal `.env` loader: reads `./.env` if present, ignores errors, skips
+/// blanks/comments, strips surrounding quotes, and never overwrites a variable
+/// that is already set in the environment.
+fn load_dotenv() {
+    let Ok(contents) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || std::env::var_os(key).is_some() {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        std::env::set_var(key, value);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenv::dotenv().ok();
+    load_dotenv();
 
     let config = OptimusConfig::from_env();
     println!("API Key set: {}", config.llm.api_key.is_some());

@@ -3,7 +3,9 @@ mod pdf_fixture;
 use optimus_agent::{compile_extraction_logic, discover_schema_from_spans, serialize_flat_graph};
 use optimus_core::{build_spatial_graph, extract_spans_from_bytes};
 use optimus_router::{calculate_layout_id, is_layout_cached, LayoutDb};
-use optimus_runtime::{build_arrow_record_batch, process_pdfs_parallel, ExtractedRecord, WasmHost};
+#[cfg(feature = "arrow")]
+use optimus_runtime::build_arrow_record_batch;
+use optimus_runtime::{process_pdfs_parallel, ExtractedRecord, WasmHost};
 use pdf_fixture::invoice_pdf_bytes;
 
 #[test]
@@ -46,9 +48,12 @@ fn test_full_pipeline_from_bytes() {
         Some("$500.50")
     );
 
-    let batch = build_arrow_record_batch(&[record]).unwrap();
-    assert_eq!(batch.num_rows(), 1);
-    assert!(batch.num_columns() >= 3);
+    #[cfg(feature = "arrow")]
+    {
+        let batch = build_arrow_record_batch(&[record]).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(batch.num_columns() >= 3);
+    }
 }
 
 #[test]
@@ -369,18 +374,20 @@ fn test_layout_db_integration() {
     // Must be a canonical 64-lowercase-hex id: `is_layout_cached` validates ids
     // before joining them into a filesystem path.
     let layout_id = "a".repeat(64);
-    let fake_wasm = vec![0x00, 0x61, 0x73, 0x6d];
+    // 8-byte magic + version: `is_layout_cached` and the runtime reject a bare
+    // 4-byte magic as a truncated module.
+    let fake_wasm = b"\0asm\x01\0\0\0".to_vec();
 
-    // Store via LayoutDb
+    // Store via LayoutDb (file-backed: `store` writes atomically to disk).
     {
         let db = LayoutDb::open(db_dir.path()).unwrap();
         assert!(db.lookup(&layout_id).unwrap().is_none());
         db.store(&layout_id, &fake_wasm).unwrap();
         let retrieved = db.lookup(&layout_id).unwrap();
         assert_eq!(retrieved, Some(fake_wasm.clone()));
-    } // db dropped — sled flushes and releases lock
+    }
 
-    // Now check via is_layout_cached (opens its own sled instance)
+    // A fresh handle must see the same on-disk entry.
     assert!(is_layout_cached(&layout_id, db_dir.path()));
 
     // Remove and verify

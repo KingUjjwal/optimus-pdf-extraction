@@ -335,7 +335,7 @@ pre.code .hlc { color: var(--text-muted); }
 <aside class="sidebar" id="sidebar">
   <div class="sidebar-header">
     <h1>Optimus</h1>
-    <div class="ver">v0.1.0 · 6 crates</div>
+    <div class="ver">v0.1.0 · 8 crates</div>
     <input class="search-box" id="search" type="text" placeholder="Search all items..." oninput="searchPages(this.value)">
   </div>
   <nav class="sidebar-nav" id="sidebar-nav">
@@ -355,28 +355,28 @@ pre.code .hlc { color: var(--text-muted); }
 // ============================================================
 const DATA = {
   stats: {
-    crates: 6, sourceFiles: 18, structs: 21, enums: 4, traits: 1,
-    functions: 62, tests: 43, benchmarks: 6, cliCommands: 8,
+    crates: 8, sourceFiles: 18, structs: 21, enums: 4, traits: 1,
+    functions: 62, tests: 263, benchmarks: 6, cliCommands: 8,
     tauriCommands: 12, components: 18, events: 15
   },
   project: {
     name: "Optimus",
     tagline: "High-Throughput Spatial Layout Analyzer & Agentic Guest Compiler Loop",
-    description: "Intelligent document extraction pipeline that ingests PDFs via memory-mapped I/O, builds R-Tree spatial graphs, fingerprints layouts via BLAKE3 invariant hashing, infers extraction schemas via heuristic + LLM, dynamically generates WASM guest code, and outputs data as Apache Arrow RecordBatches.",
-    tech: ["Rust", "WebAssembly (wasmtime)", "SolidJS", "Tauri v2", "Apache Arrow", "BLAKE3", "LLM (OpenAI/DeepSeek/Anthropic)"],
+    description: "Intelligent document extraction pipeline that ingests PDFs via path-based pdf_oxide extraction (no mmap), builds R-Tree spatial graphs, fingerprints layouts via BLAKE3 invariant hashing, infers extraction schemas via heuristic + LLM, dynamically generates WASM guest code, and outputs data as Apache Arrow RecordBatches. The retired Tauri/SolidJS shell is kept under legacy/ for reference only.",
+    tech: ["Rust", "WebAssembly (wasmtime)", "GPUI Kit", "Apache Arrow", "BLAKE3", "LLM (OpenAI/DeepSeek/Anthropic)"],
     repo: "https://github.com/anomalyco/optimus"
   },
   crates: [
     {
       id: "optimus-core", name: "optimus-core", dir: "optimus-core/",
       purpose: "Ingestion & Spatial Mapping Engine",
-      desc: "Foundational layer. Memory-maps PDFs, extracts text spans via pdf_oxide, builds R-Tree spatial graphs, generates ASCII/Markdown grid downsamplings.",
+      desc: "Foundational layer. Reads PDF bytes, extracts text spans via pdf_oxide, builds R-Tree spatial graphs, generates ASCII/Markdown grid downsamplings.",
       deps: ["optimus-guest"],
       color: "var(--primary)",
       files: [
         { name: "lib.rs", path: "optimus-core/src/lib.rs", lines: 493,
           items: [
-            { kind: "enm", name: "ExtractionError", sig: "PdfOpenFailed(io::Error) | PdfParseFailed(String) | NoSpansFound | TempFileError(io::Error) | MmapError(io::Error)", desc: "All error variants for PDF ingestion & span extraction pipeline. Implements Display, Error, From<io::Error>." },
+            { kind: "enm", name: "ExtractionError", sig: "PdfOpenFailed(io::Error) | PdfParseFailed(String) | NoSpansFound | TempFileError(io::Error)", desc: "All error variants for PDF ingestion & span extraction pipeline. Implements Display, Error, From<io::Error>." },
             { kind: "str", name: "TextSpan", sig: "pub struct TextSpan { pub text: String, pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }", desc: "A single text span with its bounding box coordinates from the PDF.", derives: ["Debug", "Clone", "Serialize", "Deserialize"] },
             { kind: "str", name: "SpatialNeighbor", sig: "pub struct SpatialNeighbor { pub index: usize, pub text: String, pub distance: f32 }", desc: "A reference to a neighboring span with its index and Euclidean distance.", derives: ["Debug", "Clone", "Serialize", "Deserialize"] },
             { kind: "str", name: "SpatialNode", sig: "pub struct SpatialNode { pub span: TextSpan, pub nearest_top: Option<SpatialNeighbor>, pub nearest_bottom: Option<SpatialNeighbor>, pub nearest_left: Option<SpatialNeighbor>, pub nearest_right: Option<SpatialNeighbor> }", desc: "A node in the spatial graph — a text span plus its four nearest cardinal neighbors.", derives: ["Debug", "Clone", "Serialize", "Deserialize"] },
@@ -384,7 +384,6 @@ const DATA = {
             { kind: "str", name: "RTreeSpan", sig: "pub struct RTreeSpan { pub index: usize, pub envelope: AABB<[f32;2]> }", desc: "Wraps a span index with its AABB bounding envelope for R-Tree indexing via rstar crate.", derives: ["Debug", "Clone"] },
             { kind: "str", name: "GridConfig", sig: "pub struct GridConfig { pub x_bucket: u32, pub y_bucket: u32 }", desc: "Configuration for ASCII/Markdown grid generation: number of buckets along X and Y axes.", derives: ["Debug", "Clone"] },
             { kind: "enm", name: "GridFormat", sig: "pub enum GridFormat { Ascii, MarkdownTable }", desc: "Output format for the downsampled document grid." },
-            { kind: "fn", name: "ingest_pdf", sig: "pub fn ingest_pdf<P: AsRef<Path>>(path: P) -> Result<Mmap>", desc: "Memory-maps a PDF file using memmap2 for zero-copy access." },
             { kind: "fn", name: "extract_spans", sig: "pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>>", desc: "Ingests a PDF and extracts all text spans with bounding boxes via pdf_oxide." },
             { kind: "fn", name: "extract_spans_from_bytes", sig: "pub fn extract_spans_from_bytes(pdf_bytes: &[u8]) -> Result<Vec<TextSpan>>", desc: "Extracts spans from raw PDF bytes (no file system needed)." },
             { kind: "fn", name: "build_spatial_graph", sig: "pub fn build_spatial_graph(spans: Vec<TextSpan>) -> SpatialGraph", desc: "Builds R-Tree from spans, then for each span finds nearest neighbor in each cardinal direction within a 5px corridor. O(N log N)." },
@@ -419,8 +418,8 @@ const DATA = {
     },
     {
       id: "optimus-router", name: "optimus-router", dir: "optimus-router/",
-      purpose: "Layout Fingerprinting & Cache Database",
-      desc: "Identifies document layouts via anchor detection, computes translation-invariant BLAKE3 hashes, and manages a sled-based persistent cache.",
+      purpose: "Layout Fingerprinting & Cache Store",
+      desc: "Identifies document layouts via anchor detection, computes translation-invariant BLAKE3 hashes, and manages a lock-free filesystem layout cache.",
       deps: ["optimus-core"],
       color: "var(--secondary)",
       files: [
@@ -429,8 +428,8 @@ const DATA = {
             { kind: "con", name: "MAX_ANCHORS", sig: "pub const MAX_ANCHORS: usize = 5", desc: "Maximum number of anchor points used for layout fingerprinting." },
             { kind: "str", name: "Anchor", sig: "pub struct Anchor { pub text: String, pub x: f32, pub y: f32, pub page: usize }", desc: "A detected anchor point — a stable document landmark with coordinates.", derives: ["Debug", "Clone", "Serialize", "Deserialize"] },
             { kind: "str", name: "AnchorDetector", sig: "pub struct AnchorDetector { pub min_confidence: f32, pub custom_keywords: Vec<String>, pub custom_patterns: Vec<Regex> }", desc: "Configurable anchor detector with custom keywords and regex patterns." },
-            { kind: "str", name: "LayoutDb", sig: "pub struct LayoutDb { db: sled::Db, path: PathBuf }", desc: "Persistent layout cache database backed by sled (embedded B-tree)." },
-            { kind: "str", name: "LayoutHealth", sig: "pub struct LayoutHealth { pub layout_id: String, pub wasm_ok: bool, pub manifest_ok: bool, pub source_ok: bool, pub sled_ok: bool }", desc: "Health check result for a cached layout entry.", derives: ["Debug", "Clone", "Serialize"] },
+            { kind: "str", name: "LayoutDb", sig: "pub struct LayoutDb { path: PathBuf }", desc: "Directory-backed layout cache over {cache_dir}/{layout_id}.wasm with atomic tempfile + persist writes (no sled)." },
+            { kind: "str", name: "LayoutHealth", sig: "pub struct LayoutHealth { pub layout_id: String, pub wasm_ok: bool, pub manifest_ok: bool, pub source_ok: bool }", desc: "Health check result for a cached layout entry.", derives: ["Debug", "Clone", "Serialize"] },
             { kind: "fn", name: "is_potential_anchor", sig: "pub fn is_potential_anchor(text: &str) -> bool", desc: "Heuristic check: uppercase, ends with colon/semicolon, or matches known label patterns." },
             { kind: "fn", name: "detect_anchor", sig: "pub fn detect_anchor(detector: &AnchorDetector, text: &str) -> bool", desc: "Runs all detector rules against text (confidence, keywords, patterns)." },
             { kind: "fn", name: "extract_anchors", sig: "pub fn extract_anchors(spans: &[TextSpan]) -> Vec<Anchor>", desc: "Extracts anchors using default detection heuristics." },
@@ -441,14 +440,14 @@ const DATA = {
             { kind: "fn", name: "compute_anchor_distances", sig: "pub fn compute_anchor_distances(spans: &[TextSpan]) -> Vec<(f32, f32)>", desc: "Computes pairwise (dx, dy) distance vectors between sorted anchors. These are translation-invariant." },
             { kind: "fn", name: "calculate_layout_id", sig: "pub fn calculate_layout_id(spans: &[TextSpan]) -> String", desc: "Hashes anchor distance vectors via BLAKE3 to produce a unique layout fingerprint." },
             { kind: "fn", name: "is_layout_cached", sig: "pub fn is_layout_cached(layout_id: &str, cache_dir: &Path) -> bool", desc: "Checks if a compiled WASM exists on disk for this layout ID." },
-            { kind: "fn", name: "is_layout_cached_with_db", sig: "pub fn is_layout_cached_with_db(layout_id: &str, db: &LayoutDb, cache_dir: &Path) -> bool", desc: "Checks cache via sled database + file system." }
+            { kind: "fn", name: "is_layout_cached_with_db", sig: "pub fn is_layout_cached_with_db(layout_id: &str, db: &LayoutDb, cache_dir: &Path) -> bool", desc: "Checks cache via the directory-backed LayoutDb + file system." }
           ],
           tests: [
             "test_anchor_heuristics — default anchor detection",
             "test_anchor_detector_custom_keywords — custom keyword matching",
             "test_compute_anchor_distances — distance vector computation",
             "test_layout_id_translation_invariance — hash stability under translation",
-            "test_layout_db_store_and_lookup — sled DB round-trip",
+            "test_layout_db_store_and_lookup — filesystem store round-trip",
             "test_is_layout_cached_from_file — file-based cache check"
           ]
         }
@@ -510,7 +509,7 @@ const DATA = {
         },
         { name: "schema.rs", path: "optimus-agent/src/schema.rs", lines: 171,
           items: [
-            { kind: "con", name: "FALLBACK_SCHEMA", sig: r#"{"invoice_number":"string","date":"string","total":"string"}"#, desc: "Hardcoded fallback schema when LLM is unavailable." },
+            { kind: "con", name: "FALLBACK_SCHEMA", sig: '{"invoice_number":"string","date":"string","total":"string"}', desc: "Hardcoded fallback schema when LLM is unavailable." },
             { kind: "fn", name: "discover_schema_llm", sig: "pub async fn discover_schema_llm(ascii_grid: &str, provider: &dyn LlmProvider, custom_prompt: Option<&str>) -> Result<(String, TokenUsage)>", desc: "LLM-based schema discovery from ASCII grid." },
             { kind: "fn", name: "discover_schema_offline", sig: "pub fn discover_schema_offline(_spans: &[TextSpan]) -> String", desc: "Returns FALLBACK_SCHEMA (offline mode)." },
             { kind: "fn", name: "infer_schema", sig: "pub fn infer_schema(spans: &[TextSpan]) -> String", desc: "Heuristic schema inference: spatial right-neighbor type detection (date/number/string)." }
@@ -560,7 +559,7 @@ const DATA = {
             { kind: "enm", name: "FailureStage", sig: "pub enum FailureStage { Ingestion, Routing, Compilation, Extraction }", desc: "Identifies which pipeline stage failed.", derives: ["Debug", "Clone", "Serialize", "Display"] },
             { kind: "str", name: "ProcessFailure", sig: "pub struct ProcessFailure { pub path: PathBuf, pub stage: FailureStage, pub error: String }", desc: "Records a document processing failure with stage and error details.", derives: ["Debug", "Clone", "Serialize"] },
             { kind: "str", name: "ProcessSummary", sig: "pub struct ProcessSummary { pub success: usize, pub failed: Vec<ProcessFailure>, pub records: Vec<ExtractedRecord> }", desc: "Summary of batch processing results. Method: total().", derives: ["Debug", "Clone", "Serialize"] },
-            { kind: "str", name: "WasmHost", sig: "pub struct WasmHost { engine: Engine, module_cache: Arc<RwLock<HashMap<String, Module>>> }", desc: "WASM execution host with in-memory module cache. Thread-safe via parking_lot RwLock." },
+            { kind: "str", name: "WasmHost", sig: "pub struct WasmHost { engine: Engine, module_cache: Arc<RwLock<HashMap<String, CachedModule>>> }", desc: "WASM execution host with in-memory module cache. Thread-safe via std RwLock." },
             { kind: "fn", name: "process_pdfs_parallel", sig: "pub fn process_pdfs_parallel(paths: &[&Path], cache_dir: &Path) -> Vec<Result<ExtractedRecord>>", desc: "Rayon-parallel batch processing: ingest → route → compile → extract for each PDF." },
             { kind: "fn", name: "process_pdfs_streaming", sig: "pub fn process_pdfs_streaming<I>(paths_iter: I, cache_dir: &Path, chunk_size: usize) -> Receiver<Result<RecordBatch>>", desc: "Streaming batch processing via channels — yields Arrow RecordBatches as they complete." },
             { kind: "fn", name: "process_pdfs_summary", sig: "pub fn process_pdfs_summary(paths: &[&Path], cache_dir: &Path) -> ProcessSummary", desc: "Parallel batch processing with comprehensive success/failure summary." },
@@ -579,7 +578,7 @@ const DATA = {
         "test_process_pdfs_parallel_single — single PDF parallel processing",
         "test_cache_hit_skips_recompilation — cache bypass verification",
         "test_error_propagation_bad_input — error handling bad PDF",
-        "test_layout_db_integration — sled DB round-trip in pipeline",
+        "test_layout_db_integration — filesystem cache round-trip in pipeline",
         "test_process_pdfs_parallel_error_propagation — parallel error handling",
         "test_dynamic_arrow_data_types — Arrow type correctness"
       ],
@@ -644,9 +643,60 @@ const DATA = {
       ]
     },
     {
-      id: "src-tauri", name: "src-tauri (Desktop)", dir: "src-tauri/",
-      purpose: "Tauri v2 Desktop Application",
-      desc: "Desktop app wrapping the full pipeline with 12 Tauri commands, streaming events, and a SolidJS frontend.",
+      id: "optimus-eval", name: "optimus-eval", dir: "optimus-eval/",
+      purpose: "Deterministic Quality Evaluation",
+      desc: "Offline (no-LLM) quality eval: field-F1 plus key-value precision/recall over a labeled fixture corpus. The binary prints per-document scores and the mean F1.",
+      deps: ["optimus-core", "optimus-agent"],
+      color: "var(--accent)",
+      files: [
+        { name: "lib.rs", path: "optimus-eval/src/lib.rs", lines: 195,
+          items: [
+            { kind: "str", name: "GroundTruth", sig: "pub struct GroundTruth { pub fields: Vec<String>, pub kv: Vec<(String, String)> }", desc: "Hand-authored expectations for one document: snake_case field keys plus optional label → value substrings.", derives: ["Debug", "Clone", "Default", "Deserialize"] },
+            { kind: "str", name: "CaseResult", sig: "pub struct CaseResult { pub name: String, pub spans: usize, pub field_precision: f64, pub field_recall: f64, pub field_f1: f64, pub kv_precision: f64, pub kv_recall: f64, pub schema: String }", desc: "Per-document score: field precision/recall/F1, KV precision/recall, span count, and the inferred schema.", derives: ["Debug", "Clone", "Serialize"] },
+            { kind: "fn", name: "evaluate_fixture", sig: "pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult>", desc: "Runs the offline pipeline on one PDF and scores it against its ground-truth JSON." },
+            { kind: "fn", name: "evaluate_corpus", sig: "pub fn evaluate_corpus(fixtures_dir: &Path) -> Result<Vec<CaseResult>>", desc: "Scores every &lt;name&gt;.pdf + &lt;name&gt;.ground_truth.json pair in a directory." }
+          ]
+        },
+        { name: "main.rs", path: "optimus-eval/src/main.rs", lines: 51,
+          items: [
+            { kind: "fn", name: "main", sig: "fn main() -> Result<()>", desc: "Evaluates the fixture corpus (default optimus-core/tests/fixtures) and prints per-document plus mean F1." }
+          ]
+        }
+      ]
+    },
+    {
+      id: "optimus-gpui", name: "optimus-gpui", dir: "optimus-gpui/",
+      purpose: "Native Desktop Application",
+      desc: "Shipped desktop app (binary <code>optimus</code>) built on GPUI Kit. Runs ingest → schema → compile → extract in-process (no IPC), with batch runs, CSV export, span-map preview, recent files, and LLM/cache settings.",
+      deps: ["optimus-core", "optimus-router", "optimus-agent", "optimus-runtime"],
+      color: "var(--primary)",
+      files: [
+        { name: "main.rs", path: "optimus-gpui/src/main.rs", lines: 1533,
+          items: [
+            { kind: "str", name: "OptimusApp", sig: "pub(crate) struct OptimusApp", desc: "Root GPUI view: document/schema/compile/extract state, activity log, cache entries, batch results, and settings." },
+            { kind: "fn", name: "main", sig: "fn main()", desc: "Boots the GPUI application and opens the Optimus window." }
+          ]
+        },
+        { name: "pipeline.rs", path: "optimus-gpui/src/pipeline.rs", lines: 953,
+          items: [
+            { kind: "fn", name: "ingest", sig: "pub fn ingest(path: PathBuf, cache_dir: &Path, config: &OptimusConfig) -> Result<IngestOutcome, String>", desc: "Extracts spans with quality/classification checks, builds the spatial graph, fingerprints the layout, and returns an IngestOutcome." },
+            { kind: "fn", name: "extract", sig: "pub fn extract(layout_id: &str, cache_dir: &Path, host: &WasmHost, flat_graph: &str) -> Result<serde_json::Value, String>", desc: "Validates the layout id, checks the manifest CACHE_VERSION, loads the cached WASM, and drives it with the current document's flat graph." },
+            { kind: "fn", name: "run_batch", sig: "pub fn run_batch(paths: Vec<PathBuf>, cache_dir: &Path, config: &OptimusConfig, custom_prompt: Option<&str>, host: &WasmHost, history: Option<&LlmCallHistory>, event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>) -> Vec<BatchEntry>", desc: "Runs the full pipeline over a list of PDFs and returns per-file BatchEntry results (generated source + compile report) for the Batch Inspector." }
+          ]
+        },
+        { name: "lib.rs", path: "optimus-gpui/src/lib.rs", lines: 952,
+          items: [
+            { kind: "fn", name: "tokenize_rust_line", sig: "pub fn tokenize_rust_line(line: &str) -> Vec<RustToken>", desc: "Tokenizes one Rust source line for syntax highlighting (comments, strings, chars, lifetimes, numbers, attributes) with contiguous byte ranges." },
+            { kind: "fn", name: "schema_diff_summary", sig: "pub fn schema_diff_summary(prev_json: &str, next_json: &str) -> String", desc: "Computes +N added, -N removed, =N kept field-name deltas between two JSON schema objects." },
+            { kind: "fn", name: "csv_document", sig: "pub fn csv_document(headers: &[String], rows: &[Vec<String>]) -> String", desc: "Renders a CSV document with escaped fields and CRLF line endings." }
+          ]
+        }
+      ]
+    },
+    {
+      id: "src-tauri", name: "src-tauri (Desktop, retired)", dir: "legacy/src-tauri/",
+      purpose: "Retired Tauri v2 Desktop Application (legacy reference only)",
+      desc: "RETIRED — kept under <code>legacy/</code> for reference; not built or shipped. Desktop app wrapping the full pipeline with 12 Tauri commands, streaming events, and a SolidJS frontend.",
       deps: ["optimus-core", "optimus-router", "optimus-agent", "optimus-runtime"],
       color: "var(--primary)",
       files: [
@@ -685,7 +735,7 @@ const DATA = {
     }
   ],
   frontend: {
-    purpose: "SolidJS + Vite SPA. Tabs: Wizard, Ingest, Pipeline, Spatial Graph, Schema, Cache, Output.",
+    purpose: "RETIRED — SolidJS + Vite SPA kept under legacy/src/. Tabs: Wizard, Ingest, Pipeline, Spatial Graph, Schema, Cache, Output.",
     main: "src/main.tsx",
     app: "src/App.tsx (244 lines) — Root component with tab navigation, pipeline state, 14 event handlers, error banner.",
     types: "src/types.ts — TextSpan, Bounds, IngestResult, IngestFullResult, ExtractedRecord, ExtractionResult, TokenUsage, SchemaInferenceResult, CompileResult, CacheEntry, PipelineEvent, TabId, PipelineStage",
@@ -743,7 +793,7 @@ const DATA = {
     { id: "cache:entry-deleted", dir: "Rust → JS", desc: "Per-entry cache delete" }
   ],
   pipeline: [
-    { step: 1, name: "PDF Ingestion", crate: "optimus-core", action: "Memory-map PDF → extract text spans via pdf_oxide" },
+    { step: 1, name: "PDF Ingestion", crate: "optimus-core", action: "Read PDF bytes → extract text spans via pdf_oxide" },
     { step: 2, name: "Spatial Graph", crate: "optimus-core", action: "Build R-Tree → find cardinal neighbors for each span" },
     { step: 3, name: "Grid Generation", crate: "optimus-core", action: "Downsample spans to ASCII/Markdown grid" },
     { step: 4, name: "Layout Fingerprint", crate: "optimus-router", action: "Detect anchors → compute distance vectors → BLAKE3 hash → check cache" },
@@ -755,9 +805,10 @@ const DATA = {
   build: {
     targets: ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"],
     commands: [
-      { name: "dev", cmd: "bun tauri dev", desc: "Run desktop app in dev mode" },
-      { name: "build", cmd: "bun tauri build", desc: "Build release desktop app" },
-      { name: "test", cmd: "cargo test --workspace", desc: "Run all workspace tests (43 tests)" },
+      { name: "dev", cmd: "make dev-ui", desc: "Run the native GPUI desktop app (<code>cargo run -p optimus-gpui</code>)" },
+      { name: "build", cmd: "make build", desc: "Build the entire workspace (<code>cargo build --workspace</code>)" },
+      { name: "legacy-tauri", cmd: "bun tauri dev | bun tauri build", desc: "RETIRED — legacy Tauri shell only; not built or shipped" },
+      { name: "test", cmd: "cargo test --workspace", desc: "Run all workspace tests (~263 tests; the 2 live-LLM tests are ignored by default)" },
       { name: "bench", cmd: "cargo bench", desc: "Run criterion benchmarks" },
       { name: "check", cmd: "cargo check --workspace", desc: "Check compilation" },
       { name: "cli-extract", cmd: "cargo run -p optimus-cli -- extract <pdf>", desc: "CLI extract single PDF" },
@@ -773,18 +824,18 @@ const DATA = {
     { name: "generate_stability_fixtures.py", desc: "Creates 10 invoice PDFs for layout ID stability testing." }
   ],
   dependencies: [
-    { name: "memmap2", ver: "0.9", desc: "Memory-mapped file I/O for zero-copy PDF access" },
-    { name: "pdf_oxide", ver: "0.2", desc: "PDF text span extraction" },
-    { name: "rstar", ver: "0.12", desc: "R-Tree spatial indexing (serde feature)" },
+    { name: "pdf_oxide", ver: "0.3.77", desc: "PDF text span extraction (legacy-crypto; ICC colour engine disabled)" },
+    { name: "rstar", ver: "0.12", desc: "R-Tree spatial indexing" },
     { name: "blake3", ver: "1.5", desc: "Cryptographic hashing for layout fingerprints" },
-    { name: "sled", ver: "0.34", desc: "Embedded B-tree database for layout cache" },
-    { name: "wasmtime", ver: "20.0", desc: "WASM runtime (Cranelift JIT compiler)" },
+    { name: "tempfile", ver: "3", desc: "Atomic filesystem cache writes (NamedTempFile → persist)" },
+    { name: "wasmtime", ver: "49", desc: "WASM runtime (Cranelift JIT; minimal runtime features)" },
     { name: "rayon", ver: "1.8", desc: "Data parallelism for batch processing" },
-    { name: "arrow", ver: "51.0", desc: "Apache Arrow columnar format (IPC)" },
+    { name: "arrow", ver: "60 (array/schema/ipc)", desc: "Apache Arrow columnar format (IPC)" },
     { name: "clap", ver: "4", desc: "CLI argument parser" },
-    { name: "tauri", ver: "2", desc: "Desktop application framework" },
-    { name: "reqwest", ver: "0.11", desc: "HTTP client for LLM API calls" },
-    { name: "parking_lot", ver: "0.12", desc: "Fast RwLock for WASM module cache" },
+    { name: "tauri", ver: "2", desc: "Retired desktop shell (kept under legacy/ for reference; not shipped)" },
+    { name: "gpui-kit", ver: "0.10", desc: "Native GPUI desktop UI framework (GPUI + gpui-component)" },
+    { name: "rfd", ver: "0.18", desc: "Native file dialog for opening PDFs" },
+    { name: "reqwest", ver: "0.13", desc: "HTTP client for LLM API calls (native-tls)" },
     { name: "criterion", ver: "0.5", desc: "Benchmarking framework (dev)" }
   ]
 };
@@ -875,8 +926,8 @@ function renderOverview() {
       <div class="stat-box"><div class="num">${DATA.stats.tests}</div><div class="label">Tests</div></div>
       <div class="stat-box"><div class="num">${DATA.stats.benchmarks}</div><div class="label">Benchmarks</div></div>
       <div class="stat-box"><div class="num">${DATA.stats.cliCommands}</div><div class="label">CLI Commands</div></div>
-      <div class="stat-box"><div class="num">${DATA.stats.tauriCommands}</div><div class="label">Tauri Commands</div></div>
-      <div class="stat-box"><div class="num">${DATA.stats.components}</div><div class="label">Frontend Components</div></div>
+      <div class="stat-box"><div class="num">${DATA.stats.tauriCommands}</div><div class="label">Tauri Commands (retired)</div></div>
+      <div class="stat-box"><div class="num">${DATA.stats.components}</div><div class="label">Frontend Components (retired)</div></div>
       <div class="stat-box"><div class="num">${DATA.stats.events}</div><div class="label">Events</div></div>
     </div>
 
@@ -893,14 +944,14 @@ function renderOverview() {
 function renderDepGraph() {
   // Compute dependency mapping
   const nodeMap = {};
-  DATA.crates.forEach(c => { nodeMap[c.name] = c; });
+  DATA.crates.forEach(c => { nodeMap[c.id] = c; });
   const rendered = new Set();
   const lines = [];
 
   // Render each crate in topological-ish order
-  const order = ['optimus-guest', 'optimus-core', 'optimus-router', 'optimus-agent', 'optimus-runtime', 'optimus-cli', 'src-tauri'];
-  order.forEach(name => {
-    const c = nodeMap[name];
+  const order = ['optimus-guest', 'optimus-core', 'optimus-router', 'optimus-agent', 'optimus-runtime', 'optimus-cli', 'optimus-eval', 'optimus-gpui', 'src-tauri'];
+  order.forEach(id => {
+    const c = nodeMap[id];
     if (!c) return;
     const page = pageId(c.id);
     lines.push(`<div class="dep-node" onclick="showPage('${page}', document.querySelector('[data-page=\"${page}\"]'))" style="border-color:${c.color};">
@@ -1028,9 +1079,9 @@ function renderFilePage(fileId) {
   `;
 }
 
-function renderIntegrationTestsPage(pageId) {
-  // Extract crate id from pageId
-  const base = pageId.replace('/integration-tests', '');
+function renderIntegrationTestsPage(id) {
+  // Page ids are hyphenated by pageId(); strip the suffix to recover the crate page id
+  const base = id.replace(/-integration-tests$/, '');
   const c = DATA.crates.find(x => pageId(x.id) === base);
   if (!c || !c.integrationTests) return '';
   return `
@@ -1047,8 +1098,8 @@ function renderIntegrationTestsPage(pageId) {
   `;
 }
 
-function renderCrateDepsPage(pageId) {
-  const base = pageId.replace('/deps', '');
+function renderCrateDepsPage(id) {
+  const base = id.replace(/-deps$/, '');
   const c = DATA.crates.find(x => pageId(x.id) === base);
   if (!c) return '';
   return `
@@ -1132,7 +1183,7 @@ function renderEvents() {
   return `
     <div class="page-header">
       <h2><span class="icon">📡</span> Event System</h2>
-      <p>15 events flowing between Rust backend (Tauri) and SolidJS frontend</p>
+      <p>15 events flowing between the retired Tauri backend and SolidJS frontend (kept under <code>legacy/</code>; not built or shipped)</p>
     </div>
     <div class="section">
       <div class="table-wrap"><table>
@@ -1162,6 +1213,8 @@ function renderCLI() {
         <tr><td><code>batch</code></td><td><code>--input, --output, --cache</code></td><td>Batch process directory of PDFs → Arrow file</td></tr>
         <tr><td><code>cache list</code></td><td><code>--cache</code></td><td>List all cached layout IDs</td></tr>
         <tr><td><code>cache clear</code></td><td><code>--cache</code></td><td>Clear entire cache</td></tr>
+        <tr><td><code>cache delete --layout-id &lt;id|prefix&gt;</code></td><td><code>--layout-id, --cache</code></td><td>Delete one cached layout entry (accepts a unique layout ID prefix)</td></tr>
+        <tr><td><code>cache inspect &lt;id|prefix&gt;</code></td><td><code>&lt;id|prefix&gt;, --cache</code></td><td>Print a cached layout's manifest.json and generated source.rs</td></tr>
         <tr><td><code>generate-grid</code></td><td><code>--path, --format</code></td><td>Print ASCII or Markdown grid representation</td></tr>
         <tr><td><code>ingest</code></td><td><code>--input, --cache</code></td><td>Pre-warm cache by ingesting PDFs</td></tr>
         <tr><td><code>status</code></td><td><code>--cache</code></td><td>Show cache statistics (count, size, dates)</td></tr>
@@ -1175,8 +1228,8 @@ function renderCLI() {
 function renderFrontend() {
   return `
     <div class="page-header">
-      <h2><span class="icon">🎨</span> Frontend (SolidJS + Vite)</h2>
-      <p>Desktop SPA with 7 tabs, 13 components, and 11 Tauri command wrappers</p>
+      <h2><span class="icon">🎨</span> Frontend (SolidJS + Vite) — RETIRED</h2>
+      <p>Legacy Tauri-era SPA kept under <code>legacy/src/</code>; not built or shipped. Desktop SPA with 7 tabs, 13 components, and 11 Tauri command wrappers (historical).</p>
     </div>
     <div class="section">
       <div class="section-title">Architecture</div>
@@ -1187,7 +1240,7 @@ function renderFrontend() {
       <p class="section-desc">${DATA.frontend.types}</p>
     </div>
     <div class="section">
-      <div class="section-title">Tauri Command Wrappers <span class="count">${DATA.frontend.lib.length}</span></div>
+      <div class="section-title">Tauri Command Wrappers (retired) <span class="count">${DATA.frontend.lib.length}</span></div>
       ${DATA.frontend.lib.map(l => `
         <div class="item-card">
           <div class="item-card-header"><span class="tag fn">fn</span><span class="name">${l.name}</span></div>
@@ -1233,7 +1286,7 @@ function renderDeps() {
   return `
     <div class="page-header">
       <h2><span class="icon">📦</span> Dependencies</h2>
-      <p>13 key dependencies across the Rust workspace</p>
+      <p>${DATA.dependencies.length} key dependencies across the Rust workspace</p>
     </div>
     <div class="section">
       <div class="table-wrap"><table>
@@ -1257,7 +1310,7 @@ function renderTests() {
   return `
     <div class="page-header">
       <h2><span class="icon">✅</span> Tests & Benchmarks</h2>
-      <p>${allTests.length} total tests (${unitCount} unit, ${integCount} integration) + ${DATA.stats.benchmarks} benchmarks</p>
+      <p>~${DATA.stats.tests} tests in the full workspace (the 2 live-LLM tests are ignored by default); ${allTests.length} documented here (${unitCount} unit, ${integCount} integration) + ${DATA.stats.benchmarks} benchmarks</p>
     </div>
     <div class="stats-row">
       <div class="stat-box"><div class="num">${unitCount}</div><div class="label">Unit Tests</div></div>
@@ -1294,35 +1347,35 @@ const pageRenderers = {
   'tests': renderTests
 };
 
-function getPageContent(pageId) {
+function getPageContent(id) {
   // Check specialized renderers
-  if (pageRenderers[pageId]) return pageRenderers[pageId]();
+  if (pageRenderers[id]) return pageRenderers[id]();
 
   // Check crate pages
   for (const c of DATA.crates) {
-    if (pageId(c.id) === pageId) return renderCratePage(pageId);
+    if (pageId(c.id) === id) return renderCratePage(id);
     for (const f of c.files) {
-      if (pageId(c.id + '/' + f.name) === pageId) return renderFilePage(pageId);
+      if (pageId(c.id + '/' + f.name) === id) return renderFilePage(id);
     }
-    if (pageId(c.id + '/integration-tests') === pageId) return renderIntegrationTestsPage(pageId);
-    if (pageId(c.id + '/deps') === pageId) return renderCrateDepsPage(pageId);
+    if (pageId(c.id + '/integration-tests') === id) return renderIntegrationTestsPage(id);
+    if (pageId(c.id + '/deps') === id) return renderCrateDepsPage(id);
   }
 
   return '<h2>Page not found</h2>';
 }
 
-function showPage(pageId, navEl) {
+function showPage(id, navEl) {
   // Update nav
   document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
   if (navEl) navEl.classList.add('active');
   else {
-    const match = document.querySelector(`[data-page="${pageId}"]`);
+    const match = document.querySelector(`[data-page="${id}"]`);
     if (match) match.classList.add('active');
   }
 
   // Render content
   const container = document.getElementById('page-container');
-  container.innerHTML = `<div class="page active">${getPageContent(pageId)}</div>`;
+  container.innerHTML = `<div class="page active">${getPageContent(id)}</div>`;
 }
 
 // ============================================================

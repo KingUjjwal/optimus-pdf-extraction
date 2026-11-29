@@ -2,19 +2,19 @@
 name = "optimus-router"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 optimus-core = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-anyhow = { workspace = true }
-sled = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
+# `LayoutDb` writes `{cache_dir}/{layout_id}.wasm` atomically via
+# `NamedTempFile::persist`, replacing the retired sled database.
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 criterion = { workspace = true }
 rand = { workspace = true }
 

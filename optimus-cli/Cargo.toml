@@ -2,17 +2,17 @@
 name = "optimus-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 optimus-core = { workspace = true }
 optimus-router = { workspace = true }
 optimus-agent = { workspace = true }
-optimus-runtime = { workspace = true }
+optimus-runtime = { workspace = true, features = ["arrow"] }
 clap = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-arrow = { workspace = true }
+arrow-ipc = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 notify = { workspace = true }

@@ -23,6 +23,8 @@ RUST_BACKTRACE ?= 1
 CACHE_DIR      ?= ./optimus_cache
 GRAPHIFY_DIR   ?= ./graphify-out
 TARGET_DIR     ?= ./target
+# Windows MSVC links test binaries in parallel and can OOM (LNK1102); serialize.
+JOB_FLAG       ?= $(if $(filter Windows_NT,$(OS)),-j 1,)
 PROFILE        ?= debug
 RELEASE_FLAG   :=
 ifeq ($(PROFILE),release)
@@ -43,8 +45,8 @@ RST  := $(ESC)[0m
 	help \
 	install install-rust install-frontend install-all \
 	build build-release build-frontend build-cli \
-	check check-all check-rust check-frontend clippy \
-	test test-all test-unit test-integration test-bench eval fuzz \
+	check check-all check-rust check-core check-frontend clippy clippy-core \
+	test test-all test-unit test-integration test-core test-bench eval fuzz \
 	dev dev-ui dev-frontend design \
 	run run-cli run-ui \
 	cli-extract cli-batch cli-ingest cli-status cli-benchmark \
@@ -131,6 +133,9 @@ check: check-rust check-frontend ## Quick check: compile + typecheck (no binarie
 check-rust: ## Cargo check all crates
 	$(CARGO) check --workspace
 
+check-core: ## Cargo check default-members (non-GUI, fast)
+	$(CARGO) check
+
 # Use bunx (the project's package manager), not npx: on a clean machine npx may
 # resolve to the unrelated npm `tsc` stub and fail with
 # "This is not the tsc command you are looking for". Mirrors CI.
@@ -141,6 +146,9 @@ check-all: clippy check-frontend ## Thorough check: clippy + tsc
 
 clippy: ## Run Clippy with warnings-as-errors
 	$(CARGO) clippy --workspace -- -D warnings
+
+clippy-core: ## Run Clippy on default-members (non-GUI)
+	$(CARGO) clippy --all-targets -- -D warnings
 
 lint: lint-rust lint-frontend ## Lint everything
 
@@ -158,13 +166,16 @@ fmt-check: ## Check Rust formatting (CI-friendly)
 # TEST
 # -------------------------------------------------------------------
 test: ## Run all tests (unit + integration)
-	$(CARGO) test --workspace
+	$(CARGO) test --workspace $(JOB_FLAG)
 
 test-unit: ## Unit tests only (skip integration tests)
-	$(CARGO) test --workspace --lib
+	$(CARGO) test --workspace --lib $(JOB_FLAG)
 
 test-integration: ## Integration tests only
-	$(CARGO) test --workspace --test '*'
+	$(CARGO) test --workspace --test '*' $(JOB_FLAG)
+
+test-core: ## Test default-members (non-GUI)
+	$(CARGO) test $(JOB_FLAG)
 
 test-bench: ## Run benchmark harness (criterion)
 	$(CARGO) bench --workspace

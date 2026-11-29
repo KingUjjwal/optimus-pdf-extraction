@@ -2,3 +2,14 @@
 # `cargo check` / `cargo test`. WASM determinism is pinned at the JIT call site:
 # optimus-agent writes `[profile.release] codegen-units = 1` into each generated
 # temp crate (see optimus-agent/src/compiler.rs).
+#
+# OPT-IN Windows fast linker (per developer, in `~/.cargo/config.toml`):
+#
+#   [target.x86_64-pc-windows-msvc]
+#   linker = "C:/Users/<you>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe"
+#
+# Keep machine-specific paths and global `[build] rustflags` out of THIS file:
+# `compiler.rs` writes `./optimus_cache/temp_crate_*` wasm crates underneath the
+# repo, so this config is walked during those builds too, and `rust-lld.exe`
+# rejects the `-flavor` link args rustc appends after `/NOLOGO`. CI gets the
+# same fast linker via PATH + CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER.

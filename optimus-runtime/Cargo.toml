@@ -2,6 +2,11 @@
 name = "optimus-runtime"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["arrow"]
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dependencies]
 optimus-core = { workspace = true }
@@ -9,11 +14,11 @@ optimus-router = { workspace = true }
 optimus-agent = { workspace = true }
 wasmtime = { workspace = true }
 rayon = { workspace = true }
-arrow = { workspace = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-parking_lot = { workspace = true }
 blake3 = { workspace = true }
 tracing = { workspace = true }
 

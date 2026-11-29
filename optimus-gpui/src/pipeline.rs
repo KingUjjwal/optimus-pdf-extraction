@@ -18,7 +18,7 @@ use optimus_core::{
     TextSpan,
 };
 use optimus_gpui::{pretty_json, DEFAULT_TEMPERATURE};
-use optimus_router::{calculate_layout_id, is_layout_cached, is_valid_layout_id, LayoutDb};
+use optimus_router::{calculate_layout_id, is_layout_cached, is_valid_layout_id};
 use optimus_runtime::{parse_extracted_with_confidence, WasmHost};
 
 /// Runs an async future on the shared Tokio runtime used by `optimus-agent`.
@@ -381,26 +381,21 @@ pub fn compile(
             source_code,
             manifest,
             attempts,
-        }) => {
-            if let Ok(db) = LayoutDb::open(cache_dir) {
-                let _ = db.store(layout_id, &wasm_bytes);
-            }
-            CompileOutcome {
-                source_code,
-                report: CompileReport {
-                    succeeded: true,
-                    model: manifest.model,
-                    size_bytes: wasm_bytes.len(),
-                    compile_attempts: manifest.compile_attempts,
-                    extraction_attempts: manifest.extraction_attempts,
-                    llm_fix_count: manifest.llm_fix_count,
-                    cost_cents,
-                    attempts,
-                    error: None,
-                    last_stderr: String::new(),
-                },
-            }
-        }
+        }) => CompileOutcome {
+            source_code,
+            report: CompileReport {
+                succeeded: true,
+                model: manifest.model,
+                size_bytes: wasm_bytes.len(),
+                compile_attempts: manifest.compile_attempts,
+                extraction_attempts: manifest.extraction_attempts,
+                llm_fix_count: manifest.llm_fix_count,
+                cost_cents,
+                attempts,
+                error: None,
+                last_stderr: String::new(),
+            },
+        },
         Err(CompilationFailure {
             error,
             last_source_code,
@@ -439,16 +434,16 @@ pub fn extract(
     layout_id: &str,
     cache_dir: &Path,
     host: &WasmHost,
+    flat_graph: &str,
 ) -> Result<serde_json::Value, String> {
     if !is_valid_layout_id(layout_id) {
         return Err(format!("invalid layout id: {layout_id:?}"));
     }
     let manifest_path = cache_dir.join(layout_id).join("manifest.json");
-    let manifest: LayoutManifest = serde_json::from_str(
-        &std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?,
-    )
-    .map_err(|e| format!("parse manifest: {e}"))?;
+    let manifest_raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
+    let manifest: LayoutManifest =
+        serde_json::from_str(&manifest_raw).map_err(|e| format!("parse manifest: {e}"))?;
     if manifest.cache_version != optimus_agent::CACHE_VERSION {
         return Err(format!(
             "cached layout is stale (v{} != v{}) — recompile",
@@ -459,8 +454,27 @@ pub fn extract(
     let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
     let wasm =
         std::fs::read(&wasm_path).map_err(|e| format!("read {}: {e}", wasm_path.display()))?;
+    // A torn publish (another process compiled this layout while we read) can
+    // leave a manifest describing different bytes than the `.wasm` on disk.
+    // Check the SAME manifest string parsed above (no second read), so the
+    // `flat_graph` we execute and the hash we trust come from one snapshot.
+    // Never execute a pair we cannot trust; the caller recompiles on Err.
+    if !optimus_agent::manifest_json_wasm_matches(&manifest_raw, &wasm) {
+        return Err(format!(
+            "cached module for {layout_id} does not match its manifest — recompile"
+        ));
+    }
+    // `layout_id` is content-invariant: documents sharing a template share an id
+    // but not their span values. Always drive the module with the current
+    // document's graph, falling back to the manifest only when the caller has
+    // no document loaded.
+    let graph = if flat_graph.trim().is_empty() {
+        manifest.flat_graph.as_str()
+    } else {
+        flat_graph
+    };
     let output = host
-        .execute_extraction(layout_id, &wasm, &manifest.flat_graph)
+        .execute_extraction(layout_id, &wasm, graph)
         .map_err(|e| format!("execute: {e}"))?;
     let (record, confidence) =
         parse_extracted_with_confidence(&output).map_err(|e| format!("parse output: {e}"))?;
@@ -518,7 +532,7 @@ pub fn run_batch(
             let mut source_code = String::new();
             let mut compile_report: Option<CompileReport> = None;
             let mut record = if ingested.is_cached {
-                match extract(&ingested.layout_id, cache_dir, host) {
+                match extract(&ingested.layout_id, cache_dir, host, &ingested.flat_graph) {
                     Ok(record) => {
                         cached = true;
                         if let Some(ref details) = ingested.cached_details {
@@ -559,7 +573,12 @@ pub fn run_batch(
                         );
                         source_code = compiled.source_code;
                         if compiled.report.succeeded {
-                            match extract(&ingested.layout_id, cache_dir, host) {
+                            match extract(
+                                &ingested.layout_id,
+                                cache_dir,
+                                host,
+                                &ingested.flat_graph,
+                            ) {
                                 Ok(value) => {
                                     record = Some(value);
                                     error = None;
@@ -678,20 +697,23 @@ pub fn load_config(cache_dir: &Path) -> OptimusConfig {
     config
 }
 
-/// Collects cached layouts from both `LayoutDb` and `{cache_dir}/*/manifest.json`.
+/// Collects cached layouts from `{cache_dir}/*.wasm` and `{cache_dir}/*/manifest.json`.
 pub fn collect_cache_entries(cache_dir: &Path) -> Vec<CacheEntryInfo> {
     let mut ids = BTreeSet::new();
-    if let Ok(db) = LayoutDb::open(cache_dir) {
-        for id in db.list_layouts() {
-            if is_valid_layout_id(&id) {
-                ids.insert(id);
-            }
-        }
-    }
     if let Ok(read_dir) = std::fs::read_dir(cache_dir) {
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if path.is_dir() && path.join("manifest.json").is_file() {
+            if path.is_file() {
+                if let Some(id) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|name| name.strip_suffix(".wasm"))
+                {
+                    if is_valid_layout_id(id) {
+                        ids.insert(id.to_string());
+                    }
+                }
+            } else if path.is_dir() && path.join("manifest.json").is_file() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if is_valid_layout_id(name) {
                         ids.insert(name.to_string());
@@ -725,4 +747,238 @@ pub fn collect_cache_entries(cache_dir: &Path) -> Vec<CacheEntryInfo> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use optimus_agent::TokenUsage;
+
+    /// A wasm module consisting of just the magic number and version.
+    const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    /// Unique scratch cache directory that removes itself on drop.
+    struct TempCacheDir {
+        path: PathBuf,
+    }
+
+    impl TempCacheDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after the UNIX epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "optimus_gpui_cache_test_{label}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp cache dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempCacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Serializes a fully populated [`LayoutManifest`] for `layout_id`.
+    fn manifest_json(layout_id: &str, schema: &str, model: &str) -> String {
+        let manifest = LayoutManifest {
+            layout_id: layout_id.to_string(),
+            schema: schema.to_string(),
+            flat_graph: r#"{"nodes":[],"edges":[]}"#.to_string(),
+            model: model.to_string(),
+            compile_attempts: 1,
+            extraction_attempts: 1,
+            llm_fix_count: 0,
+            token_usage: TokenUsage::default(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            cache_version: optimus_agent::CACHE_VERSION,
+        };
+        serde_json::to_string(&manifest).expect("serialize manifest")
+    }
+
+    #[test]
+    fn collect_cache_entries_unions_wasm_files_and_manifest_dirs() {
+        let dir = TempCacheDir::new("union");
+        let cache_dir = dir.path();
+
+        let id_a = "a".repeat(64);
+        let id_b = "b".repeat(64);
+        let id_c = "c".repeat(64);
+        let id_d = "d".repeat(64);
+        let id_e = "e".repeat(64);
+
+        // (1) `{id_a}.wasm` only: no manifest directory.
+        std::fs::write(cache_dir.join(format!("{id_a}.wasm")), WASM_HEADER)
+            .expect("write wasm-only module");
+
+        // (2) `{id_b}/manifest.json` only: no module.
+        let dir_b = cache_dir.join(&id_b);
+        std::fs::create_dir_all(&dir_b).expect("create manifest-only dir");
+        std::fs::write(
+            dir_b.join("manifest.json"),
+            manifest_json(&id_b, r#"{"vendor":"string"}"#, "manifest-only-model"),
+        )
+        .expect("write manifest-only manifest");
+
+        // (3) `{id_c}` with both sources: must be deduped into one entry.
+        let dir_c = cache_dir.join(&id_c);
+        std::fs::create_dir_all(&dir_c).expect("create combined dir");
+        std::fs::write(
+            dir_c.join("manifest.json"),
+            manifest_json(&id_c, r#"{"total":"string"}"#, "combined-model"),
+        )
+        .expect("write combined manifest");
+        std::fs::write(cache_dir.join(format!("{id_c}.wasm")), WASM_HEADER)
+            .expect("write combined module");
+
+        // (4) non-canonical file name: not a layout id, must be ignored.
+        std::fs::write(cache_dir.join("not-an-id.wasm"), WASM_HEADER)
+            .expect("write non-canonical module");
+
+        // (5) directory named like a module: not a file, must be ignored.
+        std::fs::create_dir_all(cache_dir.join(format!("{id_d}.wasm")))
+            .expect("create directory named like a module");
+
+        // (6) canonical-id directory without a manifest: no entry.
+        std::fs::create_dir_all(cache_dir.join(&id_e)).expect("create manifest-less dir");
+
+        // (7) non-canonical directory that does contain a manifest: no entry.
+        let dir_bad = cache_dir.join("not-a-layout");
+        std::fs::create_dir_all(&dir_bad).expect("create non-canonical manifest dir");
+        std::fs::write(
+            dir_bad.join("manifest.json"),
+            manifest_json("not-a-layout", r#"{"ignored":"string"}"#, "ignored-model"),
+        )
+        .expect("write non-canonical manifest");
+
+        let entries = collect_cache_entries(cache_dir);
+
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [id_a.as_str(), id_b.as_str(), id_c.as_str()],
+            "only canonical ids from either source are listed, in sorted order"
+        );
+        assert_eq!(
+            entries.iter().filter(|entry| entry.id == id_c).count(),
+            1,
+            "id_c is listed once even though it has both a module and a manifest"
+        );
+
+        let entry_a = entries
+            .iter()
+            .find(|entry| entry.id == id_a)
+            .expect("id_a has an entry");
+        assert_eq!(entry_a.wasm_bytes, WASM_HEADER.len());
+        assert_eq!(entry_a.schema, "?");
+        assert_eq!(entry_a.model, "?");
+        assert_eq!(entry_a.version, 0);
+
+        let entry_b = entries
+            .iter()
+            .find(|entry| entry.id == id_b)
+            .expect("id_b has an entry");
+        assert_eq!(entry_b.wasm_bytes, 0);
+        assert_eq!(entry_b.schema, r#"{"vendor":"string"}"#);
+        assert_eq!(entry_b.model, "manifest-only-model");
+        assert_eq!(entry_b.version, optimus_agent::CACHE_VERSION);
+
+        let entry_c = entries
+            .iter()
+            .find(|entry| entry.id == id_c)
+            .expect("id_c has an entry");
+        assert_eq!(entry_c.wasm_bytes, WASM_HEADER.len());
+        assert_eq!(entry_c.schema, r#"{"total":"string"}"#);
+        assert_eq!(entry_c.model, "combined-model");
+        assert_eq!(entry_c.version, optimus_agent::CACHE_VERSION);
+
+        assert!(
+            !entries.iter().any(|entry| entry.id == "not-an-id"),
+            "non-canonical file names are never listed"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.id == id_d),
+            "directories named like modules are never listed"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.id == id_e),
+            "canonical-id directories without a manifest.json are never listed"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.id == "not-a-layout"),
+            "non-canonical directory names are never listed, even with a manifest.json"
+        );
+    }
+
+    #[test]
+    fn collect_cache_entries_falls_back_when_manifest_is_unparsable() {
+        let dir = TempCacheDir::new("bad-manifest");
+        let id = "e".repeat(64);
+        let layout_dir = dir.path().join(&id);
+        std::fs::create_dir_all(&layout_dir).expect("create layout dir");
+        std::fs::write(layout_dir.join("manifest.json"), "{ not valid json")
+            .expect("write unparsable manifest");
+
+        let entries = collect_cache_entries(dir.path());
+
+        assert_eq!(entries.len(), 1, "the directory is still discoverable");
+        let entry = &entries[0];
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.schema, "?");
+        assert_eq!(entry.model, "?");
+        assert_eq!(entry.version, 0);
+        assert_eq!(entry.wasm_bytes, 0);
+    }
+
+    #[test]
+    fn collect_cache_entries_returns_empty_for_missing_directory() {
+        let dir = TempCacheDir::new("missing");
+        let missing = dir.path().join("does-not-exist");
+
+        assert!(collect_cache_entries(&missing).is_empty());
+        assert!(
+            !missing.exists(),
+            "collect_cache_entries must not create the cache dir"
+        );
+    }
+
+    /// A manifest whose `wasm_blake3` describes different bytes than the cached
+    /// module must be rejected before the module is executed; `run_batch` then
+    /// falls back to a compile. No real module is needed: the guard fires before
+    /// `execute_extraction`.
+    #[test]
+    fn extract_rejects_manifest_wasm_mismatch() {
+        let dir = TempCacheDir::new("manifest-mismatch");
+        let id = "a".repeat(64);
+        let layout_dir = dir.path().join(&id);
+        std::fs::create_dir_all(&layout_dir).expect("create layout dir");
+
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&manifest_json(&id, "{}", "m")).expect("parse test manifest");
+        manifest["wasm_blake3"] = serde_json::json!("0".repeat(64));
+        std::fs::write(
+            layout_dir.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("serialize tampered manifest"),
+        )
+        .expect("write tampered manifest");
+        std::fs::write(dir.path().join(format!("{id}.wasm")), WASM_HEADER)
+            .expect("write cached module");
+
+        let err = extract(&id, dir.path(), &WasmHost::new(), "g")
+            .expect_err("a mismatched manifest must be rejected");
+        assert!(
+            err.contains("does not match its manifest"),
+            "unexpected error: {err}"
+        );
+    }
 }

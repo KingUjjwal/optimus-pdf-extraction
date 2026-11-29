@@ -4,9 +4,9 @@
 
 Optimus combines **R-Tree spatial indexing**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, and **agentic JIT guest code compilation (Rust → WASM)** for fast, sandboxed, accurate document extraction.
 
-Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~191 tests, 8 Rust crates, 60+ Make targets.
+Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~263 tests, 8 Rust crates, 60+ Make targets.
 
-> **Toolchain:** Rust ≥ 1.96 (wasmtime 49 MSRV), `wasm32-unknown-unknown` target. See `rust-toolchain.toml`.
+> **Toolchain:** Rust ≥ 1.96 (workspace `rust-version`, inherited by every member; wasmtime 49 sets the floor), `wasm32-unknown-unknown` target. `rust-toolchain.toml` tracks stable.
 
 ---
 
@@ -21,7 +21,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 │            ▼            ▼            ▼            ▼                    │
 │         Spans        Layout ID    Schema +     Sandboxed               │
 │         R-Tree       (BLAKE3)     WASM code    Extraction              │
-│         Grid         Cache DB     LLM Loop      (wasmtime)             │
+│         Grid         FS cache     LLM Loop      (wasmtime)             │
 │                                                                       │
 │  ┌─────────────┐                                               │
 │  │ Native UI:  │  GPUI Kit (Rust, GPU-accelerated)              │
@@ -37,12 +37,13 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 
 | Crate | Purpose | Key Capabilities |
 |-------|---------|-----------------|
-| `optimus-core` | Ingestion & Spatial Mapping | Memory-mapped PDF I/O, pdf_oxide span extraction, R-Tree (rstar) spatial graph, ASCII/Markdown grid downsampling |
-| `optimus-router` | Layout Fingerprinting & Routing | Anchor detection (colon/heuristic/regex), BLAKE3 invariant hashing, sled layout DB, cache health validation/repair |
+| `optimus-core` | Ingestion & Spatial Mapping | Path-based pdf_oxide extraction (no mmap), R-Tree (rstar) spatial graph, ASCII/Markdown grid downsampling |
+| `optimus-router` | Layout Fingerprinting & Routing | Anchor detection (colon/heuristic/regex), BLAKE3 invariant hashing, lock-free filesystem layout cache (`{cache_dir}/{layout_id}.wasm`), cache health validation/repair |
 | `optimus-agent` | Agentic Compiler Loop | LLM + heuristic schema inference, dynamic guest Rust code generation, self-correcting compile LLM feedback loop, cost tracking, token budgets |
 | `optimus-runtime` | High-Throughput Execution | Wasmtime sandbox (Cranelift), zero-copy FFI, pre-compilation module cache, Rayon parallel pipeline, Arrow RecordBatch output |
 | `optimus-guest` | Guest Stdlib | `parse_flat_graph`, `find_right_of`, `find_label_value`, `find_transaction_rows`, `cell_for_header`, `row_to_object`, `emit_json`/`emit_json_typed`, `alloc`/`free_buf` — all `no_std` compatible (15+ fns) |
 | `optimus-cli` | CLI Interface | 8 subcommands (extract, batch, cache, grid, ingest, status, benchmark, watch), `--format json|arrow` |
+| `optimus-eval` | Deterministic Quality Eval | Field F1 and key-value precision/recall scoring against labeled fixtures |
 | `optimus-gpui` | Native Desktop App | GPUI Kit UI, in-process ingest/schema/compile/extract, batch runs, CSV export, span-map preview, recent files, LLM/cache settings, rfd file picker |
 | `legacy/src-tauri/` + `legacy/src/` | Retired Tauri/SolidJS shell | Kept for reference only; excluded from the workspace and the default build |
 
@@ -51,7 +52,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 ## Features
 
 ### Spatial Ingestion
-- Memory-mapped PDF loading (`memmap2`)
+- Path-based `pdf_oxide` extraction (no mmap); `extract_spans_from_bytes` also accepts raw bytes
 - `pdf_oxide 0.3` span extraction with font metadata (`font_size`, `is_bold`, `is_italic`) + `#[cfg(test)]` mock fallback
 - Text-quality gating: U+FFFD / dollar-as-space / substitution-cipher garble / CID-C1 detectors with per-page OCR reasons (`text_quality.rs`)
 - PDF type classification: text / scanned / image / mixed via lopdf content-stream sampling, with span-based fallback (`classify.rs`)
@@ -63,9 +64,9 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 ### Layout Fingerprinting
 - Anchor detection: colon-suffixed labels, all-uppercase, regex patterns, keyword matches
 - Translation-invariant BLAKE3 hashing of top-5 anchor distance vectors
-- Persistent cache via sled (B-tree key-value store)
-- `LayoutHealth` validation: detects missing WASM/manifest/Sled entries
-- `repair_layout()` auto-recovers from partial corruption
+- Lock-free filesystem cache: atomic `{layout_id}.wasm` writes (`tempfile` → `persist`)
+- `LayoutHealth` validation: detects missing WASM/manifest/source artifacts
+- `repair_layout()` prunes corrupt/incomplete artifacts (no sled restore fallback)
 
 ### Schema Inference
 - **Heuristic**: `discover_schema_from_spans(spans)` — finds `Label:` spans → nearest right-neighbor value → infers type (`date`/`number`/`string`), plus deterministic key-value detection (`table_kv.rs`), a font-aware prose filter, and a `transactions` **array** field (with detected columns) when `detect_transactions_columns` recognizes a repeated table. Bare `infer_schema(spans)` is the same without the array augmentation.
@@ -78,17 +79,17 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - `cargo build --target wasm32-unknown-unknown --release` compilation
 - Self-correcting loop: rustc errors → LLM fix prompt → retry (exponential backoff, max 5 attempts)
 - Extraction validation loop: runs WASM, checks all schema fields present, LLM fix if missing (max 3 attempts)
-- Artifact caching: `{cache_dir}/{layout_id}/` with `{layout_id}.wasm`, `source.rs`, `manifest.json`
+- Artifact caching: `{cache_dir}/{layout_id}.wasm` plus `{cache_dir}/{layout_id}/` with `source.rs`, `manifest.json`, `compile_attempts.json`
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=5`): stale entries flagged
+- Cache versioning (`CACHE_VERSION=6`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from
 
 ### High-Throughput Extraction
 - Wasmtime JIT execution (Cranelift `OptLevel::Speed`)
-- Module pre-compilation cache (`Arc<RwLock<HashMap<String, Module>>`)
+- Module pre-compilation cache (`Arc<RwLock<HashMap<String, CachedModule>>>`)
 - Zero-copy FFI: alloc→write→extract→free_buf
 - Rayon-parallel pipeline (`process_pdfs_parallel`, `process_pdfs_streaming`)
 - Dynamic `ExtractedRecord` via `HashMap<String, String>`
-- Apache Arrow RecordBatch output (dynamic schema)
+- Apache Arrow RecordBatch output (dynamic schema; `arrow-array` + `arrow-schema`)
 
 ### Native Desktop App (GPUI Kit)
 - Native, GPU-accelerated Rust UI — no webview, no IPC bridge
@@ -120,7 +121,7 @@ rustup target add wasm32-unknown-unknown
 make dev                # Native GPUI desktop app (cargo run -p optimus-gpui)
 make build              # Build entire workspace (debug)
 make check              # Cargo check (includes the native app)
-make test               # All tests (~191)
+make test               # All tests (~263)
 make test-all           # Full CI gate: lint + tests
 ```
 
@@ -275,7 +276,7 @@ OPTIMUS_LLM_API_KEY=... OPTIMUS_LLM_BASE_URL=... OPTIMUS_LLM_MODEL=... \
 
 ## Test Suite
 
-~186 tests across the workspace (unit + integration), plus 6 `proptest`
+~263 tests across the workspace (unit + integration), plus 3 `proptest`
 property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 
 | Suite | Location |
@@ -284,7 +285,7 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 | Property (core) | `optimus-core/src/{lib,classify,text_quality}.rs` (`proptest`) |
 | Integration (core/router/runtime) | each crate's `tests/` |
 | JIT end-to-end | `optimus-runtime/tests/integration_test.rs` (compiles + runs real WASM) |
-| Native UI | `optimus-gpui/src/main.rs` (result rendering helpers) |
+| Native UI | `optimus-gpui/src/lib.rs` and `src/pipeline.rs` (tokenizer/CSV/schema helpers; pipeline + cache-entry tests) |
 | Live LLM loop (ignored) | `optimus-runtime/tests/llm_live.rs` (schema + codegen + extraction; needs a key) |
 | Fuzzing (nightly) | `fuzz/fuzz_targets/` — `make fuzz` |
 
@@ -296,15 +297,15 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 |-------|-----------|
 | Desktop framework | GPUI Kit 0.10 (GPUI + gpui-component) |
 | Native file dialog | `rfd` |
-| PDF ingestion | `memmap2` + `pdf_oxide` |
+| PDF ingestion | `pdf_oxide` (path-based extraction, no mmap) |
 | Spatial indexing | `rstar` (R-Tree) |
 | Hashing | BLAKE3 |
-| Cache DB | sled |
+| Layout cache | Filesystem (`{cache_dir}/{layout_id}.wasm`, atomic writes) |
 | LLM | OpenAI-compatible / Anthropic (via reqwest) |
 | Compilation | `rustc --target wasm32-unknown-unknown` |
 | WASM runtime | `wasmtime` (Cranelift) |
 | Parallelism | Rayon + tokio |
-| Output | Apache Arrow |
+| Output | Apache Arrow IPC (`arrow-array` / `arrow-schema` / `arrow-ipc`) |
 | CLI | clap |
 | Observability | tracing + tracing-subscriber |
 | Config | TOML + env vars |

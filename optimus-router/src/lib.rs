@@ -1,6 +1,7 @@
 use optimus_core::TextSpan;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -299,72 +300,182 @@ pub fn calculate_layout_id(spans: &[TextSpan]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Persistent layout database backed by sled.
-/// Maps layout_id → compiled WASM bytes.
+/// Lock-free, directory-backed layout cache.
+///
+/// Maps `layout_id` → `{cache_dir}/{layout_id}.wasm`, the file the compiler
+/// already writes. There is no database and no exclusive lock: any number of
+/// processes may share a cache directory. `store` publishes bytes with an
+/// atomic rename, so readers never observe a partially written module.
 pub struct LayoutDb {
-    db: sled::Db,
     path: PathBuf,
 }
 
+/// Error returned when a caller passes a non-canonical layout id.
+///
+/// `is_valid_layout_id` is the only path-traversal defence: every entry point
+/// that joins an id into a path validates first.
+fn invalid_layout_id(layout_id: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("invalid layout id: {}", layout_id),
+    )
+}
+
+/// A minimal valid module header: magic plus the version-1 encoding.
+const WASM_HEADER: [u8; 8] = *b"\0asm\x01\0\0\0";
+
+/// Reads the eight-byte WASM header (magic + version).
+///
+/// `Ok(None)` means the file does not exist; `Ok(Some(false))` means it exists
+/// but is empty, truncated, or not a WASM module. Checking the version as well
+/// as the magic catches truncation that leaves the first four bytes intact.
+fn wasm_magic_ok(path: &Path) -> std::io::Result<Option<bool>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut header = [0u8; 8];
+    Ok(Some(match file.read_exact(&mut header) {
+        Ok(()) => header == WASM_HEADER,
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e),
+    }))
+}
+
 impl LayoutDb {
+    /// Opens the cache rooted at `path`.
+    ///
+    /// Does **not** create `path`: read-only callers (`cache list`, `cache
+    /// clear`) must not materialise an empty cache directory.
     #[tracing::instrument(skip_all)]
-    pub fn open(path: &Path) -> Result<Self, sled::Error> {
-        let db = sled::open(path)?;
+    pub fn open(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
-            db,
             path: path.to_path_buf(),
         })
     }
 
+    /// Validates `layout_id` and resolves `{self.path}/{layout_id}.wasm`.
+    fn wasm_path(&self, layout_id: &str) -> std::io::Result<PathBuf> {
+        if !is_valid_layout_id(layout_id) {
+            return Err(invalid_layout_id(layout_id));
+        }
+        Ok(self.path.join(format!("{}.wasm", layout_id)))
+    }
+
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
-    pub fn lookup(&self, layout_id: &str) -> Result<Option<Vec<u8>>, sled::Error> {
-        self.db
-            .get(layout_id.as_bytes())
-            .map(|v| v.map(|iv| iv.to_vec()))
+    pub fn lookup(&self, layout_id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let wasm_path = self.wasm_path(layout_id)?;
+        match fs::read(&wasm_path) {
+            // Match `contains`/`is_layout_cached`: an interrupted write that left
+            // a 0-byte artifact is a cache miss, not a valid module.
+            Ok(bytes) if bytes.is_empty() => Ok(None),
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Stores compiled WASM bytes under `layout_id`.
     ///
+    /// **Compatibility/test API.** Production `.wasm` writes go through the
+    /// compiler in `optimus-agent` (`persist_bytes_atomically`); this method
+    /// keeps the round-trip contract for tests and external callers. Staging
+    /// permissions and stale-temp sweeping are delegated to
+    /// [`optimus_core::staging_tempfile`] and
+    /// [`optimus_core::sweep_stale_temp_files`] so every writer shares one
+    /// implementation.
+    ///
     /// Callers must pass a canonical layout id (`is_valid_layout_id`) — e.g. the
-    /// output of [`calculate_layout_id`]. Layout ids are joined into filesystem
-    /// paths by [`is_layout_cached`], [`LayoutDb::validate_layout`] and
-    /// [`LayoutDb::repair_layout`]; storing arbitrary keys (e.g. `../../evil`)
-    /// would poison the cache, even though `lookup`/`remove` stay permissive
-    /// for legacy rows.
+    /// output of [`calculate_layout_id`]. Non-canonical ids (including
+    /// `../../evil`) are rejected with [`std::io::ErrorKind::InvalidInput`]
+    /// rather than being joined into a path.
+    ///
+    /// The bytes are written to a temporary file in `self.path` and published
+    /// with `persist` (an atomic replace), so a concurrent reader sees either
+    /// the previous module or the new one, never a partial write. Stale staging
+    /// files left by a crash are swept first.
     #[tracing::instrument(skip(self, wasm_bytes), fields(layout_id = %layout_id))]
-    pub fn store(&self, layout_id: &str, wasm_bytes: &[u8]) -> Result<(), sled::Error> {
-        self.db.insert(layout_id.as_bytes(), wasm_bytes)?;
-        self.db.flush()?;
-        Ok(())
+    pub fn store(&self, layout_id: &str, wasm_bytes: &[u8]) -> std::io::Result<()> {
+        let wasm_path = self.wasm_path(layout_id)?;
+        fs::create_dir_all(&self.path)?;
+        optimus_core::sweep_stale_temp_files(&self.path, optimus_core::STALE_TEMP_MAX_AGE);
+        let mut tmp = optimus_core::staging_tempfile(&self.path)?;
+        tmp.write_all(wasm_bytes)?;
+        tmp.flush()?;
+        // Flush the data to the filesystem before the rename makes it visible:
+        // a crash must not publish a header that is intact while the body is not.
+        tmp.as_file().sync_all()?;
+
+        // On Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` can fail with
+        // ERROR_ACCESS_DENIED while another process replaces the same module.
+        // Two writers for one layout are expected (CLI + GPUI), so retry briefly
+        // rather than failing the extraction.
+        let mut delay = std::time::Duration::from_millis(2);
+        for _ in 0..5 {
+            match tmp.persist(&wasm_path) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.error.kind() == ErrorKind::PermissionDenied => {
+                    tmp = e.file;
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
+        tmp.persist(&wasm_path).map(|_| ()).map_err(|e| e.error)
     }
 
     /// Existence check that does not copy the (potentially large) WASM blob out
-    /// of sled, unlike `lookup`.
+    /// of the cache, unlike `lookup`. A 0-byte artifact (an interrupted write)
+    /// does not count as present.
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
-    pub fn contains(&self, layout_id: &str) -> Result<bool, sled::Error> {
-        self.db.contains_key(layout_id.as_bytes())
+    pub fn contains(&self, layout_id: &str) -> std::io::Result<bool> {
+        let wasm_path = self.wasm_path(layout_id)?;
+        match fs::metadata(&wasm_path) {
+            Ok(meta) => Ok(meta.len() > 0),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Lists cached layout ids.
+    /// Lists cached layout ids, sorted.
     ///
-    /// Rows whose key is not a canonical 64-char lowercase hex id are filtered
-    /// out: callers join these strings into `cache_dir` paths, so a legacy or
-    /// corrupted key must never escape as a path component.
+    /// Files whose stem is not a canonical 64-char lowercase hex id are
+    /// filtered out: callers join these strings into `cache_dir` paths, so a
+    /// legacy or corrupted name must never escape as a path component. Returns
+    /// an empty list when the directory does not exist.
     #[tracing::instrument(skip(self))]
     pub fn list_layouts(&self) -> Vec<String> {
-        self.db
-            .iter()
-            .filter_map(|r| r.ok())
-            .filter_map(|(k, _)| std::str::from_utf8(&k).ok().map(str::to_owned))
-            .filter(|k| is_valid_layout_id(k))
-            .collect()
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return Vec::new();
+        };
+        let mut layouts: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            // A directory named `<64hex>.wasm` is not a cached module; listing it
+            // would surface an id that no remove/read path can ever clear.
+            .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".wasm"))
+                    .map(str::to_owned)
+            })
+            .filter(|id| is_valid_layout_id(id))
+            .collect();
+        layouts.sort();
+        layouts
     }
 
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
-    pub fn remove(&self, layout_id: &str) -> Result<(), sled::Error> {
-        self.db.remove(layout_id.as_bytes())?;
-        self.db.flush()?;
-        Ok(())
+    pub fn remove(&self, layout_id: &str) -> std::io::Result<()> {
+        let wasm_path = self.wasm_path(layout_id)?;
+        match fs::remove_file(&wasm_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     #[tracing::instrument(skip(self))]
@@ -380,7 +491,6 @@ impl LayoutDb {
                 wasm_ok: false,
                 manifest_ok: false,
                 source_ok: false,
-                sled_ok: false,
             };
         }
         let wasm_path = self.path.join(format!("{}.wasm", layout_id));
@@ -388,23 +498,26 @@ impl LayoutDb {
         let source_path = self.path.join(layout_id).join("source.rs");
 
         // `metadata()` success already implies existence; the extra `exists()`
-        // was a redundant (and racy) syscall.
-        let wasm_ok = fs::metadata(&wasm_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+        // was a redundant (and racy) syscall. `wasm_ok` matches `repair_layout`
+        // and `is_layout_cached`: the 8-byte magic+version header must be present.
+        let wasm_ok = matches!(wasm_magic_ok(&wasm_path), Ok(Some(true)));
         let manifest_ok = manifest_path.exists();
         let source_ok = source_path.exists();
-        let sled_ok = self.contains(layout_id).unwrap_or(false);
 
         LayoutHealth {
             layout_id: layout_id.to_string(),
             wasm_ok,
             manifest_ok,
             source_ok,
-            sled_ok,
         }
     }
 
+    /// Validates a layout's cached module, pruning unusable artifacts.
+    ///
+    /// Without a database there is nothing to restore from: a missing or
+    /// corrupt `.wasm` can only be recompiled. In that case `{layout_id}.wasm`
+    /// and `{cache_dir}/{layout_id}/` are deleted so the next run misses the
+    /// cache and recompiles, and an `Err` explains why.
     #[tracing::instrument(skip(self), fields(layout_id = %layout_id))]
     pub fn repair_layout(&self, layout_id: &str) -> Result<(), String> {
         // Validate before joining into a path — `repair_layout` can remove the
@@ -412,52 +525,19 @@ impl LayoutDb {
         if !is_valid_layout_id(layout_id) {
             return Err(format!("invalid layout id: {}", layout_id));
         }
-        let health = self.validate_layout(layout_id);
         let wasm_path = self.path.join(format!("{}.wasm", layout_id));
         let artifact_dir = self.path.join(layout_id);
-        fs::create_dir_all(&artifact_dir)
-            .map_err(|e| format!("create {:?}: {}", artifact_dir, e))?;
 
-        if !health.wasm_ok && health.sled_ok {
-            // Do not silently report success when the repair itself failed.
-            return match self.lookup(layout_id) {
-                Ok(Some(bytes)) if bytes.starts_with(b"\0asm") => fs::write(&wasm_path, &bytes)
-                    .map_err(|e| format!("write {:?}: {}", wasm_path, e)),
-                Ok(Some(_)) => {
-                    // Older CLI builds stored the literal `"cached"` marker.
-                    // Writing it to disk would create a corrupt module; drop the
-                    // entry so the next extraction recompiles.
-                    let _ = self.remove(layout_id);
-                    Err(format!(
-                        "cannot repair {}: sled bytes are not a WASM module",
-                        layout_id
-                    ))
-                }
-                Ok(None) => Err(format!(
-                    "cannot repair {}: sled reports cached but no bytes",
-                    layout_id
-                )),
-                Err(e) => Err(format!(
-                    "cannot repair {}: sled lookup failed: {}",
-                    layout_id, e
-                )),
-            };
-        }
+        let reason = match wasm_magic_ok(&wasm_path) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) => "not a WASM module",
+            Ok(None) => "no WASM bytes found",
+            Err(e) => return Err(format!("read {:?}: {}", wasm_path, e)),
+        };
 
-        if !health.sled_ok && health.wasm_ok {
-            let bytes = fs::read(&wasm_path).map_err(|e| format!("read {:?}: {}", wasm_path, e))?;
-            return self
-                .store(layout_id, &bytes)
-                .map_err(|e| format!("store {}: {}", layout_id, e));
-        }
-
-        if !health.wasm_ok && !health.sled_ok {
-            let _ = fs::remove_dir_all(&artifact_dir);
-            let _ = self.remove(layout_id);
-            return Err(format!("Cannot repair {}: no WASM bytes found", layout_id));
-        }
-
-        Ok(())
+        let _ = fs::remove_file(&wasm_path);
+        let _ = fs::remove_dir_all(&artifact_dir);
+        Err(format!("Cannot repair {}: {}", layout_id, reason))
     }
 }
 
@@ -468,7 +548,6 @@ pub struct LayoutHealth {
     pub wasm_ok: bool,
     pub manifest_ok: bool,
     pub source_ok: bool,
-    pub sled_ok: bool,
 }
 
 impl std::fmt::Debug for LayoutDb {
@@ -480,41 +559,26 @@ impl std::fmt::Debug for LayoutDb {
 }
 
 /// Checks if a pre-compiled WASM module exists for this layout ID.
-/// Tries file-based lookup first (fast, no sled overhead), then sled LayoutDb.
+///
+/// The `{cache_dir}/{layout_id}.wasm` file is the sole source of truth. A file
+/// that is empty or lacks the 8-byte `\0asm\x01\0\0\0` header (an interrupted
+/// write, a legacy placeholder, or non-WASM junk) is not a hit.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn is_layout_cached(layout_id: &str, cache_dir: &Path) -> bool {
     if !is_valid_layout_id(layout_id) {
         return false;
     }
     let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    // A truncated/0-byte artifact (e.g. an interrupted write) is not a hit.
-    if fs::metadata(&wasm_path)
-        .map(|m| m.len() > 0)
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if let Ok(db) = LayoutDb::open(cache_dir) {
-        if db.contains(layout_id).unwrap_or(false) {
-            return true;
-        }
-    }
-    false
+    matches!(wasm_magic_ok(&wasm_path), Ok(Some(true)))
 }
 
-/// Checks if a layout is cached using an existing LayoutDb reference (avoids reopening sled).
-#[tracing::instrument(level = "debug", skip(db))]
-pub fn is_layout_cached_with_db(layout_id: &str, db: &LayoutDb, cache_dir: &Path) -> bool {
-    if !is_valid_layout_id(layout_id) {
-        return false;
-    }
-    if db.contains(layout_id).unwrap_or(false) {
-        return true;
-    }
-    let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    fs::metadata(&wasm_path)
-        .map(|m| m.len() > 0)
-        .unwrap_or(false)
+/// Checks if a layout is cached, reusing an existing [`LayoutDb`] handle.
+///
+/// The database is now a thin view over `cache_dir`, so this delegates to
+/// [`is_layout_cached`] and keeps `db` for API compatibility.
+#[tracing::instrument(level = "debug", skip(_db))]
+pub fn is_layout_cached_with_db(layout_id: &str, _db: &LayoutDb, cache_dir: &Path) -> bool {
+    is_layout_cached(layout_id, cache_dir)
 }
 
 #[cfg(test)]
@@ -691,21 +755,25 @@ mod tests {
     fn test_layout_db_store_and_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let db = LayoutDb::open(dir.path()).unwrap();
+        assert_eq!(db.path(), dir.path());
 
         let layout_id = "a".repeat(64);
         let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]; // minimal wasm header
 
         assert!(db.lookup(&layout_id).unwrap().is_none());
+        assert!(!db.contains(&layout_id).unwrap());
 
         db.store(&layout_id, &wasm_bytes).unwrap();
-        let retrieved = db.lookup(&layout_id).unwrap();
-        assert_eq!(retrieved, Some(wasm_bytes.clone()));
+        assert_eq!(db.lookup(&layout_id).unwrap(), Some(wasm_bytes));
+        assert!(db.contains(&layout_id).unwrap());
+        assert!(dir.path().join(format!("{}.wasm", layout_id)).exists());
 
         let layouts = db.list_layouts();
         assert_eq!(layouts, vec![layout_id.clone()]);
 
         db.remove(&layout_id).unwrap();
         assert!(db.lookup(&layout_id).unwrap().is_none());
+        assert!(!dir.path().join(format!("{}.wasm", layout_id)).exists());
     }
 
     #[test]
@@ -714,33 +782,182 @@ mod tests {
         let db = LayoutDb::open(dir.path()).unwrap();
 
         let valid = "b".repeat(64);
-        db.store(&valid, b"wasm").unwrap();
-        // Legacy / hostile rows stored directly must not be listed: callers
-        // join these strings into filesystem paths.
-        db.store("legacy-key", b"wasm").unwrap();
-        db.store("../etc/passwd", b"wasm").unwrap();
-        db.store(&"A".repeat(64), b"wasm").unwrap(); // uppercase is not canonical
+        db.store(&valid, b"\0asm\x01\0\0\0").unwrap();
+
+        // Non-canonical ids must never be joined into a path, so `store`
+        // rejects them instead of writing `legacy-key.wasm` or `../etc/passwd`.
+        let uppercase = "A".repeat(64);
+        for bad in ["legacy-key", "../etc/passwd", uppercase.as_str()] {
+            let err = db
+                .store(bad, b"wasm")
+                .expect_err("invalid id must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+
+        // A stray file that bypassed `store` must not be listed.
+        std::fs::write(dir.path().join("not-an-id.wasm"), b"\0asm").unwrap();
 
         assert_eq!(db.list_layouts(), vec![valid]);
-        // Lookup remains permissive for the legacy row.
-        assert!(db.lookup("legacy-key").unwrap().is_some());
     }
 
     #[test]
-    fn repair_layout_rejects_non_wasm_sled_bytes() {
+    fn repair_layout_removes_corrupt_wasm() {
         let dir = tempfile::tempdir().unwrap();
         let db = LayoutDb::open(dir.path()).unwrap();
         let layout_id = "f".repeat(64);
+        let wasm_path = dir.path().join(format!("{}.wasm", layout_id));
+        let artifact_dir = dir.path().join(&layout_id);
         // Legacy CLI placeholder, not a WASM module.
-        db.store(&layout_id, b"cached").unwrap();
+        std::fs::write(&wasm_path, b"cached").unwrap();
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("manifest.json"), b"{}").unwrap();
 
         let err = db.repair_layout(&layout_id).expect_err("placeholder");
-        assert!(err.contains("not a WASM module"), "{err}");
+        assert!(err.contains("WASM"), "{err}");
+        assert!(!wasm_path.exists());
+        assert!(!artifact_dir.exists());
+    }
+
+    #[test]
+    fn repair_layout_errors_when_wasm_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "e".repeat(64);
+        let artifact_dir = dir.path().join(&layout_id);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("manifest.json"), b"{}").unwrap();
+
+        let err = db.repair_layout(&layout_id).expect_err("missing wasm");
+        assert!(err.contains("no WASM bytes"), "{err}");
+        assert!(!artifact_dir.exists());
         assert!(!dir.path().join(format!("{}.wasm", layout_id)).exists());
-        assert!(
-            db.lookup(&layout_id).unwrap().is_none(),
-            "corrupt entry should be removed so the next run recompiles"
+    }
+
+    #[test]
+    fn open_does_not_create_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("does-not-exist");
+        let db = LayoutDb::open(&nested).unwrap();
+
+        assert!(!nested.exists(), "open must not create the cache directory");
+        assert!(db.list_layouts().is_empty());
+    }
+
+    #[test]
+    fn store_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "c".repeat(64);
+
+        db.store(&layout_id, b"\0asm\x01\0\0\0").unwrap();
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![format!("{}.wasm", layout_id)]);
+    }
+
+    #[test]
+    fn concurrent_stores_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (1..=8).map(|i| format!("{:064x}", i)).collect();
+        let cache_dir = dir.path();
+
+        std::thread::scope(|scope| {
+            for id in &ids {
+                scope.spawn(move || {
+                    let db = LayoutDb::open(cache_dir).unwrap();
+                    db.store(id, b"\0asm\x01\0\0\0").unwrap();
+                });
+            }
+        });
+
+        let db = LayoutDb::open(dir.path()).unwrap();
+        for id in &ids {
+            let bytes = db.lookup(id).unwrap().expect("stored module");
+            assert!(bytes.starts_with(b"\0asm"), "{id}");
+        }
+        assert_eq!(db.list_layouts().len(), ids.len());
+    }
+
+    #[test]
+    fn store_overwrites_existing_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "1".repeat(64);
+
+        db.store(&layout_id, b"\0asm\x01\0\0\0first").unwrap();
+        db.store(&layout_id, b"\0asm\x01\0\0\0second").unwrap();
+
+        assert_eq!(
+            db.lookup(&layout_id).unwrap().as_deref(),
+            Some(&b"\0asm\x01\0\0\0second"[..])
         );
+        assert_eq!(db.list_layouts(), vec![layout_id]);
+    }
+
+    #[test]
+    fn contended_stores_of_one_key_leave_a_single_valid_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "2".repeat(64);
+
+        std::thread::scope(|scope| {
+            for marker in 0..8u8 {
+                let cache_dir = dir.path();
+                let layout_id = layout_id.clone();
+                scope.spawn(move || {
+                    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+                    bytes.push(marker);
+                    LayoutDb::open(cache_dir)
+                        .unwrap()
+                        .store(&layout_id, &bytes)
+                        .unwrap();
+                });
+            }
+        });
+
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let bytes = db.lookup(&layout_id).unwrap().expect("one winner");
+        assert_eq!(&bytes[..8], b"\0asm\x01\0\0\0");
+        assert_eq!(bytes.len(), 9, "a rename must publish a whole file");
+        assert_eq!(db.list_layouts(), vec![layout_id]);
+    }
+
+    #[test]
+    fn empty_file_is_a_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "3".repeat(64);
+        std::fs::write(dir.path().join(format!("{}.wasm", layout_id)), b"").unwrap();
+
+        assert!(!db.contains(&layout_id).unwrap());
+        assert!(db.lookup(&layout_id).unwrap().is_none());
+        assert!(!is_layout_cached(&layout_id, dir.path()));
+    }
+
+    #[test]
+    fn repair_layout_rejects_truncated_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "4".repeat(64);
+        let wasm_path = dir.path().join(format!("{}.wasm", layout_id));
+        // Valid magic, missing version: the old 4-byte check called this healthy.
+        std::fs::write(&wasm_path, b"\0asm").unwrap();
+
+        let err = db.repair_layout(&layout_id).expect_err("truncated module");
+        assert!(err.contains("not a WASM module"), "{err}");
+        assert!(!wasm_path.exists());
+    }
+
+    #[test]
+    fn list_layouts_ignores_directories_named_like_wasm() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "5".repeat(64);
+        std::fs::create_dir_all(dir.path().join(format!("{}.wasm", layout_id))).unwrap();
+
+        assert!(db.list_layouts().is_empty());
     }
 
     #[test]
@@ -748,12 +965,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout_id = "a".repeat(64);
         let wasm_path = dir.path().join(format!("{}.wasm", layout_id));
-        std::fs::write(&wasm_path, b"fake wasm").unwrap();
+        std::fs::write(&wasm_path, b"\0asm\x01\0\0\0").unwrap();
 
         assert!(is_layout_cached(&layout_id, dir.path()));
 
         std::fs::remove_file(&wasm_path).unwrap();
         assert!(!is_layout_cached(&layout_id, dir.path()));
+    }
+
+    #[test]
+    fn non_wasm_file_is_not_a_cache_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "a".repeat(64);
+        let wasm_path = dir.path().join(format!("{}.wasm", layout_id));
+        // Legacy CLI placeholder / junk: present and non-empty, but not a module.
+        std::fs::write(&wasm_path, b"fake wasm").unwrap();
+
+        assert!(!is_layout_cached(&layout_id, dir.path()));
+        assert!(
+            !LayoutDb::open(dir.path())
+                .unwrap()
+                .validate_layout(&layout_id)
+                .wasm_ok
+        );
+    }
+
+    #[test]
+    fn test_is_layout_cached_with_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        let layout_id = "d".repeat(64);
+
+        assert!(!is_layout_cached_with_db(&layout_id, &db, dir.path()));
+
+        db.store(&layout_id, b"\0asm\x01\0\0\0").unwrap();
+        assert!(is_layout_cached_with_db(&layout_id, &db, dir.path()));
     }
 
     #[test]
@@ -764,5 +1010,18 @@ mod tests {
         assert!(!is_valid_layout_id("../etc/passwd"));
         assert!(!is_valid_layout_id(&"g".repeat(64)));
         assert!(!is_layout_cached("../evil", std::path::Path::new(".")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = LayoutDb::open(dir.path()).unwrap();
+        for bad in ["short", "../etc/passwd", "legacy-key"] {
+            for err in [
+                db.lookup(bad).unwrap_err(),
+                db.contains(bad).unwrap_err(),
+                db.store(bad, b"wasm").unwrap_err(),
+                db.remove(bad).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+            }
+        }
     }
 }

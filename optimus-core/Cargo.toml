@@ -2,18 +2,19 @@
 name = "optimus-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-memmap2 = { workspace = true }
 # Pin exact: 0.3.78 fails to compile upstream (`missing field DocumentIR.defined_names`).
-pdf_oxide = "=0.3.77"
+# `legacy-crypto` is required for the PDFs we ship against; the default feature
+# set also builds the qcms/ICC colour engine, which we never invoke.
+pdf_oxide = { version = "=0.3.77", default-features = false, features = ["legacy-crypto"] }
 rstar = { workspace = true }
 tempfile = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-log = { workspace = true }
 tracing = { workspace = true }
-lopdf = "0.45"
+# Default features pull chrono (clock) + rayon, neither of which classify.rs uses.
+lopdf = { version = "0.45", default-features = false }
 
 [dev-dependencies]
 criterion = { workspace = true }

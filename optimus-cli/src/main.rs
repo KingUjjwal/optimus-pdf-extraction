@@ -100,10 +100,18 @@ enum CacheCommand {
         #[arg(short, long, default_value = "./optimus_cache")]
         cache: PathBuf,
     },
-    /// Delete a single cached layout entry by ID
+    /// Delete a single cached layout entry by ID or unique prefix
     Delete {
-        /// Layout ID hash to delete
+        /// Layout ID hash (or unique prefix) to delete
         #[arg(short, long)]
+        layout_id: String,
+        /// Cache directory
+        #[arg(short, long, default_value = "./optimus_cache")]
+        cache: PathBuf,
+    },
+    /// Inspect a cached layout's manifest and generated Rust source
+    Inspect {
+        /// Layout ID hash (or unique prefix) to inspect
         layout_id: String,
         /// Cache directory
         #[arg(short, long, default_value = "./optimus_cache")]
@@ -146,6 +154,9 @@ fn main() -> Result<()> {
             CacheCommand::Clear { cache } => commands::cache_clear(&cache)?,
             CacheCommand::Delete { layout_id, cache } => {
                 commands::cache_delete(&layout_id, &cache)?
+            }
+            CacheCommand::Inspect { layout_id, cache } => {
+                commands::cache_inspect(&layout_id, &cache)?
             }
         },
         Commands::GenerateGrid { path, format } => {

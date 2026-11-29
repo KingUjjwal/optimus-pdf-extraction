@@ -74,6 +74,20 @@ impl Default for CacheConfig {
     }
 }
 
+pub(crate) const DEFAULT_LLM_TEMPERATURE: f32 = 0.3;
+
+/// Clamps temperature into `0.0..=2.0`, ignoring NaN and non-finite values.
+pub(crate) fn sanitize_temperature(t: f32) -> Option<f32> {
+    t.is_finite().then(|| t.clamp(0.0, 2.0))
+}
+
+fn env_temperature() -> Option<f32> {
+    std::env::var("OPTIMUS_LLM_TEMPERATURE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .and_then(sanitize_temperature)
+}
+
 #[derive(Debug, Clone)]
 /// LLM provider configuration (API key, model, costs).
 pub struct LlmConfig {
@@ -81,6 +95,7 @@ pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
     pub max_tokens_per_call: u32,
+    pub temperature: f32,
     pub provider_enabled: bool,
     pub input_cost_per_1m: f64,
     pub output_cost_per_1m: f64,
@@ -155,6 +170,7 @@ impl Default for LlmConfig {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o-mini".into(),
             max_tokens_per_call: 16384,
+            temperature: DEFAULT_LLM_TEMPERATURE,
             provider_enabled: false,
             input_cost_per_1m: 0.15,
             output_cost_per_1m: 0.60,
@@ -214,6 +230,7 @@ impl OptimusConfig {
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(16384)
                     .clamp(1, 16384),
+                temperature: env_temperature().unwrap_or(DEFAULT_LLM_TEMPERATURE),
                 provider_enabled,
                 input_cost_per_1m: std::env::var("OPTIMUS_LLM_INPUT_COST")
                     .ok()
@@ -299,6 +316,7 @@ impl OptimusConfig {
             base_url: Option<String>,
             model: Option<String>,
             max_tokens_per_call: Option<u32>,
+            temperature: Option<f32>,
             input_cost_per_1m: Option<f64>,
             output_cost_per_1m: Option<f64>,
         }
@@ -331,6 +349,11 @@ impl OptimusConfig {
                     if std::env::var("OPTIMUS_LLM_MAX_TOKENS").is_err() {
                         if let Some(v) = llm.max_tokens_per_call {
                             config.llm.max_tokens_per_call = v.clamp(1, 16384);
+                        }
+                    }
+                    if env_temperature().is_none() {
+                        if let Some(v) = llm.temperature.and_then(sanitize_temperature) {
+                            config.llm.temperature = v;
                         }
                     }
                     if std::env::var("OPTIMUS_LLM_INPUT_COST").is_err() {
@@ -463,5 +486,51 @@ dir = "/tmp/optimus_test_cache"
         let cfg = OptimusConfig::from_file(Path::new("does_not_exist_xyz.toml"));
         assert_eq!(cfg.core.max_spans, CoreConfig::default().max_spans);
         assert_eq!(cfg.runtime.batch_size, RuntimeConfig::default().batch_size);
+        assert!((cfg.llm.temperature - 0.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn llm_temperature_parses_clamps_and_ignores_non_finite() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("OPTIMUS_LLM_TEMPERATURE").ok();
+        std::env::remove_var("OPTIMUS_LLM_TEMPERATURE");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("optimus.toml");
+
+        // Valid TOML temperature
+        std::fs::write(&path, "[llm]\ntemperature = 0.75\n").unwrap();
+        let cfg = OptimusConfig::from_file(&path);
+        assert!((cfg.llm.temperature - 0.75).abs() < 1e-6);
+
+        // Out-of-range TOML values are clamped to 0.0..=2.0
+        std::fs::write(&path, "[llm]\ntemperature = 5.0\n").unwrap();
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 2.0).abs() < 1e-6);
+
+        std::fs::write(&path, "[llm]\ntemperature = -0.5\n").unwrap();
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 0.0).abs() < 1e-6);
+
+        // NaN / inf in TOML are ignored, falling back to default 0.3
+        std::fs::write(&path, "[llm]\ntemperature = nan\n").unwrap();
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 0.3).abs() < 1e-6);
+        std::fs::write(&path, "[llm]\ntemperature = inf\n").unwrap();
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 0.3).abs() < 1e-6);
+
+        // Env override takes precedence and clamps
+        std::fs::write(&path, "[llm]\ntemperature = 0.75\n").unwrap();
+        std::env::set_var("OPTIMUS_LLM_TEMPERATURE", "3.5");
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 2.0).abs() < 1e-6);
+
+        // Non-finite env value is ignored
+        std::env::set_var("OPTIMUS_LLM_TEMPERATURE", "NaN");
+        assert!((OptimusConfig::from_env().llm.temperature - 0.3).abs() < 1e-6);
+        assert!((OptimusConfig::from_file(&path).llm.temperature - 0.75).abs() < 1e-6);
+
+        if let Some(val) = prev {
+            std::env::set_var("OPTIMUS_LLM_TEMPERATURE", val);
+        } else {
+            std::env::remove_var("OPTIMUS_LLM_TEMPERATURE");
+        }
     }
 }

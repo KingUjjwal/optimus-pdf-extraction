@@ -21,6 +21,8 @@ include_font_size = true
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 max_tokens_per_call = 16384
+# Sampling temperature (0.0..=2.0)
+# temperature = 0.3
 # Cost estimates per 1M tokens (USD)
 input_cost_per_1m = 0.15
 output_cost_per_1m = 0.60
