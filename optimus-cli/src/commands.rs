@@ -12,9 +12,12 @@ pub fn extract_single(path: &Path, cache: &Path, format: &str) -> Result<()> {
     };
     eprintln!("Layout ID: {}", optimus_agent::display_id(&layout_id));
 
-    match format {
+    match format.to_lowercase().as_str() {
         "arrow" => {
-            let field_names: Vec<&str> = record.fields.keys().map(|k| k.as_str()).collect();
+            // Sorted field order keeps the Arrow schema stable across runs;
+            // `HashMap` iteration order is randomized per process.
+            let mut field_names: Vec<&str> = record.fields.keys().map(|k| k.as_str()).collect();
+            field_names.sort_unstable();
             let record_value = serde_json::to_value(&record.fields)?;
             let batch = optimus_runtime::build_dynamic_arrow_batch(&[record_value], &field_names)?;
 
@@ -23,20 +26,38 @@ pub fn extract_single(path: &Path, cache: &Path, format: &str) -> Result<()> {
             writer.write(&batch)?;
             writer.finish()?;
         }
-        _ => println!("{}", serde_json::to_string(&record)?),
+        _ => {
+            let sorted: std::collections::BTreeMap<_, _> = record.fields.iter().collect();
+            println!("{}", serde_json::to_string(&sorted)?);
+        }
     }
 
     Ok(())
 }
 
+/// Case-insensitive `.pdf` check: `scan.PDF` and `scan.Pdf` are PDFs too and
+/// were silently skipped by exact-match extension comparisons.
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
 #[tracing::instrument(level = "info", skip_all, fields(input = %input.display(), output = %output.display()))]
 pub fn batch_extract(input: &Path, output: &Path, cache: &Path) -> Result<()> {
     use std::fs;
+    // Fail fast on an unwritable output location instead of extracting (and
+    // possibly compiling) everything first and only then erroring.
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            anyhow::bail!("output directory does not exist: {}", parent.display());
+        }
+    }
     let mut pdf_paths = Vec::new();
     for entry in fs::read_dir(input)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "pdf") {
+        if is_pdf_path(&path) {
             pdf_paths.push(path);
         }
     }
@@ -65,6 +86,15 @@ pub fn batch_extract(input: &Path, output: &Path, cache: &Path) -> Result<()> {
     writer.finish()?;
 
     eprintln!("Arrow IPC written to {}", output.display());
+    // An all-failed (or empty) batch still writes a valid empty Arrow file
+    // above, but must not report success to scripts: exit non-zero.
+    if summary.success == 0 {
+        anyhow::bail!(
+            "no PDFs extracted successfully ({} found, {} failed)",
+            pdf_paths.len(),
+            summary.failed.len()
+        );
+    }
     Ok(())
 }
 
@@ -356,7 +386,7 @@ pub fn ingest(input: &Path, cache: &Path) -> Result<()> {
     for entry in fs::read_dir(input)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "pdf") {
+        if is_pdf_path(&path) {
             pdf_paths.push(path);
         }
     }
@@ -443,13 +473,22 @@ pub fn status(cache: &Path) -> Result<()> {
             Some(m) => (m.model, format!("v{}", m.cache_version)),
             None => ("-".to_string(), "?".to_string()),
         };
+        // Distinguish "no manifest file" from "manifest file is corrupt":
+        // the latter needs a recompile/delete, the former is a wasm-only entry.
+        let manifest_label = if !manifest_exists {
+            "no"
+        } else if model == "-" {
+            "unparseable"
+        } else {
+            "yes"
+        };
         println!(
             "  - {}: {} bytes | model={} | cache={} | manifest={} | source={}",
             optimus_agent::display_id(&id),
             size,
             model,
             version,
-            if manifest_exists { "yes" } else { "no" },
+            manifest_label,
             if source_exists { "yes" } else { "no" },
         );
     }
@@ -556,6 +595,14 @@ use std::sync::mpsc::channel;
 
 #[tracing::instrument(level = "info", skip_all, fields(dir = %dir.display()))]
 pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
+    // Reject missing paths and plain files up front: `notify` happily watches
+    // a file, which turned `--dir some.pdf` into a silent forever-hang.
+    if !dir.is_dir() {
+        anyhow::bail!(
+            "watch directory does not exist or is not a directory: {}",
+            dir.display()
+        );
+    }
     let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let r = running.clone();
     ctrlc::set_handler(move || {
@@ -585,9 +632,7 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                     ..
                 }) => {
                     for path in paths {
-                        if path.extension().is_some_and(|e| e == "pdf")
-                            && processed.insert(path.clone())
-                        {
+                        if is_pdf_path(&path) && processed.insert(path.clone()) {
                             println!("New PDF detected: {}", path.display());
                             match extract_single(&path, cache, "json") {
                                 Ok(_) => println!("Successfully extracted {}", path.display()),
@@ -606,9 +651,7 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                     ..
                 }) => {
                     for path in paths {
-                        if path.extension().is_some_and(|e| e == "pdf")
-                            && processed.insert(path.clone())
-                        {
+                        if is_pdf_path(&path) && processed.insert(path.clone()) {
                             std::thread::sleep(std::time::Duration::from_millis(500));
                             println!("New PDF detected: {}", path.display());
                             match extract_single(&path, cache, "json") {
@@ -1001,5 +1044,48 @@ mod tests {
         let dir = TempCacheDir::new("delete_traversal");
         assert!(resolve_layout_id("../../etc/passwd", &dir.0).is_err());
         assert!(resolve_layout_id("..", &dir.0).is_err());
+    }
+
+    #[test]
+    fn is_pdf_path_is_case_insensitive() {
+        assert!(is_pdf_path(Path::new("scan.pdf")));
+        assert!(is_pdf_path(Path::new("scan.PDF")));
+        assert!(is_pdf_path(Path::new("scan.Pdf")));
+        assert!(!is_pdf_path(Path::new("scan.pdfx")));
+        assert!(!is_pdf_path(Path::new("notes.txt")));
+        assert!(!is_pdf_path(Path::new("noext")));
+    }
+
+    #[test]
+    fn batch_extract_empty_dir_fails_after_writing() {
+        // An empty batch writes a valid empty Arrow file but must report
+        // failure (non-zero exit for scripts), not silent success.
+        let dir = TempCacheDir::new("batch_empty");
+        let input = dir.0.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let output = dir.0.join("out.arrow");
+        let err = batch_extract(&input, &output, &dir.0.join("cache"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no PDFs extracted successfully"),
+            "unexpected error: {err}"
+        );
+        assert!(output.is_file(), "empty Arrow file should still be written");
+    }
+
+    #[test]
+    fn batch_extract_rejects_missing_output_parent_before_processing() {
+        let dir = TempCacheDir::new("batch_bad_output");
+        let input = dir.0.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let output = dir.0.join("no-such-dir").join("out.arrow");
+        let err = batch_extract(&input, &output, &dir.0.join("cache"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("output directory does not exist"),
+            "unexpected error: {err}"
+        );
     }
 }

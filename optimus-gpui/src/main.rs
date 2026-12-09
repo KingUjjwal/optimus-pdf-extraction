@@ -1483,7 +1483,21 @@ fn self_test(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Initializes tracing on stderr. The desktop app previously never installed
+/// a subscriber, so every `#[tracing::instrument]` pipeline log was silently
+/// dropped and `RUST_LOG` had no effect. Logs go to stderr, never stdout
+/// (the `--self-test` JSON record is printed to stdout).
+fn init_tracing() {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".to_string());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 fn main() {
+    init_tracing();
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|arg| arg == "--self-test") {
         let Some(path) = args.get(pos + 1) else {
@@ -1499,13 +1513,45 @@ fn main() {
         }
     }
 
-    let startup_path = args
-        .iter()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .map(PathBuf::from)
-        .filter(|path| path.is_file());
+    // Warn (instead of silently ignoring) on unknown flags and on a startup
+    // path that is not an existing file; both used to vanish into a bare GUI.
+    let mut startup_path: Option<PathBuf> = None;
+    for arg in args.iter().skip(1) {
+        if arg.starts_with('-') {
+            eprintln!("warning: ignoring unknown argument {arg:?}");
+        } else if startup_path.is_none() {
+            let path = PathBuf::from(arg);
+            if path.is_file() {
+                startup_path = Some(path);
+            } else {
+                eprintln!("warning: ignoring startup path {arg:?}: not an existing file");
+            }
+        }
+    }
 
+    // Run the GUI on a thread with a large stack: GPUI's debug-build render
+    // frames overflow the default 1 MB main-thread stack on Windows
+    // (`thread 'main' has overflowed its stack` at launch), while release
+    // builds happen to fit. `make dev-ui` (debug) must not crash on open.
+    let gui = std::thread::Builder::new()
+        .name("optimus-gui".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_gui(startup_path));
+    match gui {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                eprintln!("Optimus GUI thread panicked");
+                std::process::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("failed to start GUI thread: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_gui(startup_path: Option<PathBuf>) {
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Optimus — PDF → WASM Extraction Studio".into()),

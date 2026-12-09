@@ -81,7 +81,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - Extraction validation loop: runs WASM, checks all schema fields present, LLM fix if missing (max 3 attempts)
 - Artifact caching: `{cache_dir}/{layout_id}.wasm` plus `{cache_dir}/{layout_id}/` with `source.rs`, `manifest.json`, `compile_attempts.json`
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=6`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from
+- Cache versioning (`CACHE_VERSION=7`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from
 
 ### High-Throughput Extraction
 - Wasmtime JIT execution (Cranelift `OptLevel::Speed`)

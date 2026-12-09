@@ -389,7 +389,13 @@ pub fn infer_schema_with_features(
     }
 
     if fields.is_empty() {
-        return FALLBACK_SCHEMA.to_string();
+        // No labels detected: report an honestly empty schema instead of the
+        // invoice-shaped FALLBACK_SCHEMA, which sent label-less documents
+        // (e.g. prose-only PDFs) down a compile path that inevitably failed
+        // validation against phantom invoice fields. Callers that need a
+        // placeholder (offline LLM discovery) use FALLBACK_SCHEMA explicitly;
+        // the runtime guards the empty case with a clear error.
+        return "{}".to_string();
     }
     let obj: serde_json::Value = fields
         .into_iter()
@@ -1073,6 +1079,32 @@ mod tests {
             !obj.contains_key("please_note"),
             "body prose should not become a schema field: {schema}"
         );
+    }
+
+    #[test]
+    fn infer_schema_on_prose_only_spans_is_empty_object() {
+        // No labels anywhere: the schema must be honestly empty, not the
+        // invoice-shaped fallback (which produced phantom-field compile
+        // failures on prose-only documents).
+        fn s(text: &str) -> TextSpan {
+            TextSpan {
+                text: text.into(),
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 12.0,
+                page: Some(1),
+                font_size: 12.0,
+                is_bold: false,
+                is_italic: false,
+            }
+        }
+        let spans = vec![
+            s("This is just a paragraph of ordinary prose text."),
+            s("It has no labels and no key value pairs at all."),
+        ];
+        assert_eq!(infer_schema(&spans), "{}");
+        assert_eq!(crate::discover_schema_from_spans(&spans), "{}");
     }
 
     #[test]

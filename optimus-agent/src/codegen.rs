@@ -327,7 +327,7 @@ pub async fn generate_guest_rust_code(
 
     let system = templates::CODE_GENERATION_SYSTEM.to_string();
     let user_prompt = templates::code_generation_user(schema, flat_graph, layout_priors);
-    let (response, usage) = record_llm_call(
+    let (response, usage) = match record_llm_call(
         llm,
         LlmCallType::CodeGeneration,
         &system,
@@ -335,7 +335,18 @@ pub async fn generate_guest_rust_code(
         history,
         event_tx,
     )
-    .await?;
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            // A dead/unreachable provider must not hard-fail compilation when
+            // the deterministic offline template can serve the same schema.
+            // (Previously a configured-but-down LLM made Compile unusable.)
+            tracing::warn!("LLM code generation failed ({e}); falling back to offline template");
+            let code = generate_guest_rust_code_offline(schema);
+            return Ok((code, TokenUsage::default()));
+        }
+    };
 
     tracing::debug!(
         "LLM raw codegen response ({} chars):\n{}",
@@ -391,6 +402,42 @@ mod tests {
                 .unwrap();
         assert_eq!(fields.len(), 3);
         assert!(fields.iter().any(|f| f.name == "invoice_number"));
+    }
+
+    struct FailingProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingProvider {
+        async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+            anyhow::bail!("connection refused (simulated dead provider)")
+        }
+        fn model_name(&self) -> &str {
+            "failing-test-model"
+        }
+        fn cost_config(&self) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_codegen_falls_back_to_offline_template_on_llm_error() {
+        // A configured-but-unreachable provider must degrade to the
+        // deterministic template instead of failing compilation outright.
+        let provider = FailingProvider;
+        let (code, usage) = generate_guest_rust_code(
+            r#"{"total":"string"}"#,
+            "Total:|None|None|None|$5.00\n",
+            None,
+            Some(&provider),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(code.contains("fn extract"), "fallback code: {code}");
+        assert!(code.contains("total"), "fallback code: {code}");
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
     }
 
     #[test]

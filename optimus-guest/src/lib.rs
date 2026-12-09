@@ -41,6 +41,14 @@ pub fn parse_flat_graph(input: &str) -> Vec<FlatGraphLine> {
     lines
 }
 
+/// True when a candidate value is itself a label (trailing colon, e.g.
+/// `"Total:"`). Such neighbours mean "value missing, next label follows" —
+/// returning them as the value silently produced label-as-value garbage
+/// (`date = "Total:"`) for forms with empty fields.
+fn looks_like_label(s: &str) -> bool {
+    s.trim_end().ends_with(':')
+}
+
 /// Finds the right neighbor of a node matching the given anchor text.
 pub fn find_right_of(graph: &[FlatGraphLine], anchor: &str) -> Option<String> {
     graph.iter().find(|l| l.text == anchor).and_then(|l| {
@@ -509,7 +517,11 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 pub fn find_label_value(graph: &[FlatGraphLine], label: &str) -> Option<String> {
     let label = label.trim();
     for l in graph {
-        if l.text.trim().eq_ignore_ascii_case(label) && l.right != "None" && !l.right.is_empty() {
+        if l.text.trim().eq_ignore_ascii_case(label)
+            && l.right != "None"
+            && !l.right.is_empty()
+            && !looks_like_label(&l.right)
+        {
             return Some(l.right.clone());
         }
     }
@@ -517,7 +529,11 @@ pub fn find_label_value(graph: &[FlatGraphLine], label: &str) -> Option<String> 
     // directly below rather than to the right. Only fall back after the
     // right-neighbour check so side-by-side layouts keep precedence.
     for l in graph {
-        if l.text.trim().eq_ignore_ascii_case(label) && l.bottom != "None" && !l.bottom.is_empty() {
+        if l.text.trim().eq_ignore_ascii_case(label)
+            && l.bottom != "None"
+            && !l.bottom.is_empty()
+            && !looks_like_label(&l.bottom)
+        {
             return Some(l.bottom.clone());
         }
     }
@@ -554,7 +570,7 @@ pub fn find_label_values(graph: &[FlatGraphLine], labels: &[&str]) -> Vec<Option
         .map(|label| {
             let key = label.trim().to_lowercase();
             if let Some(l) = index.get(&key) {
-                if l.right != "None" && !l.right.is_empty() {
+                if l.right != "None" && !l.right.is_empty() && !looks_like_label(&l.right) {
                     return Some(l.right.clone());
                 }
             }
@@ -870,6 +886,32 @@ mod tests {
         for (label, value) in labels.iter().zip(values.iter()) {
             assert_eq!(value, &find_label_value(&graph, label));
         }
+    }
+
+    #[test]
+    fn test_find_label_value_rejects_label_like_neighbours() {
+        // Empty form fields: the only neighbour is the NEXT label. Those must
+        // not be returned as values (previously `date = "Total:"`).
+        let input = "Invoice Number:|None|Date:|None|None\n\
+                      Date:|None|Total:|None|None\n\
+                      Total:|None|None|None|None\n\
+                      Account:|None|None|None|Status:\n";
+        let graph = parse_flat_graph(input);
+        assert_eq!(find_label_value(&graph, "Invoice Number:"), None);
+        assert_eq!(find_label_value(&graph, "Date:"), None);
+        assert_eq!(find_label_value(&graph, "Total:"), None);
+        // Right-neighbour label is rejected too.
+        assert_eq!(find_label_value(&graph, "Account:"), None);
+        // Batch path agrees.
+        let values = find_label_values(&graph, &["Invoice Number:", "Date:", "Account:"]);
+        assert_eq!(values, vec![None, None, None]);
+        // A genuine below value still resolves (form-style layout).
+        let input2 = "Bill To:|None|Acme Corp|None|None\n";
+        let graph2 = parse_flat_graph(input2);
+        assert_eq!(
+            find_label_value(&graph2, "Bill To:").as_deref(),
+            Some("Acme Corp")
+        );
     }
 
     #[test]

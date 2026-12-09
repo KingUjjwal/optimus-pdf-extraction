@@ -419,8 +419,9 @@ fn make_failure(
 /// changes. Cached WASM built from an older guest must be recompiled instead of
 /// served. v4 changed the multi-page coordinate space and `_confidence` JSON;
 /// v5 adds `table_rows_below` with footer/cell-assignment guards; v6 binds
-/// `manifest.json` to the exact `.wasm` bytes via `wasm_blake3`.
-pub const CACHE_VERSION: u32 = 6;
+/// `manifest.json` to the exact `.wasm` bytes via `wasm_blake3`; v7 rejects
+/// label-like neighbours (trailing colon) as values in `find_label_value`.
+pub const CACHE_VERSION: u32 = 7;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`

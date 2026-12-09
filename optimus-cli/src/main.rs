@@ -25,7 +25,7 @@ enum Commands {
         #[arg(short, long, default_value = "./optimus_cache")]
         cache: PathBuf,
         /// Output format: json | arrow
-        #[arg(short, long, default_value = "json")]
+        #[arg(short, long, default_value = "json", value_parser = ["json", "arrow"], ignore_case = true)]
         format: String,
     },
     /// Batch process a directory of PDFs
@@ -50,7 +50,7 @@ enum Commands {
         /// Path to PDF file
         path: PathBuf,
         /// Format: ascii | markdown
-        #[arg(short, long, default_value = "ascii")]
+        #[arg(short, long, default_value = "ascii", value_parser = ["ascii", "markdown"], ignore_case = true)]
         format: String,
     },
     /// Ingest a directory of PDFs to pre-warm the cache
@@ -71,7 +71,10 @@ enum Commands {
     /// Benchmark extraction throughput
     Benchmark {
         /// Number of iterations
-        #[arg(short, long, default_value = "1000")]
+        // No short flag: `-c` is the cache directory on every subcommand, and
+        // duplicating it here panics clap's debug asserts (and is ambiguous
+        // in release builds).
+        #[arg(long, default_value = "1000")]
         count: usize,
         /// Cache directory
         #[arg(short, long, default_value = "./optimus_cache")]
@@ -123,7 +126,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let default_filter = match cli.verbose {
-        0 => "warn,optimus_agent=info,optimus_runtime=info,optimus_router=info",
+        0 => "warn",
         1 => "info",
         2 => "debug",
         _ => "trace",
@@ -132,6 +135,9 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_target(false)
+        // Logs must never share stdout with JSON/Arrow payloads: the fmt
+        // layer defaults to stdout, which corrupted redirected output.
+        .with_writer(std::io::stderr)
         .init();
 
     match cli.command {

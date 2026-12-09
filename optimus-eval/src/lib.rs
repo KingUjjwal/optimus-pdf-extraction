@@ -120,7 +120,11 @@ pub fn evaluate_corpus(fixtures_dir: &Path) -> Result<Vec<CaseResult>> {
     for entry in std::fs::read_dir(fixtures_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "pdf") {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("pdf"))
+        {
             continue;
         }
         let stem = path.with_extension("");

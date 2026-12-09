@@ -5464,6 +5464,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -374,7 +374,24 @@ pub fn extract_from_spans_with_schema(
                 Some(s) if !s.is_empty() && s != "{}" => s.to_string(),
                 _ => {
                     let features = optimus_agent::DocumentFeatures::compute(&core_spans);
-                    optimus_agent::discover_schema_from_spans_with_features(&core_spans, &features)
+                    let inferred = optimus_agent::discover_schema_from_spans_with_features(
+                        &core_spans,
+                        &features,
+                    );
+                    // A label-less document (prose, tables without detected
+                    // columns) yields an empty schema. Fail fast with an
+                    // actionable message instead of compiling a phantom
+                    // schema and dying in extraction validation.
+                    let empty = serde_json::from_str::<serde_json::Value>(&inferred)
+                        .ok()
+                        .and_then(|v| v.as_object().map(|o| o.is_empty()))
+                        .unwrap_or(false);
+                    if empty {
+                        anyhow::bail!(
+                            "no extractable fields found in document: no field labels detected"
+                        );
+                    }
+                    inferred
                 }
             };
             let bytes = optimus_agent::compile_extraction_logic(
@@ -1090,6 +1107,39 @@ mod tests {
             manifest["created_at"].as_str(),
             Some(created_at_before.as_str()),
             "a fresh compile must republish the manifest"
+        );
+    }
+
+    #[test]
+    fn extract_from_spans_without_labels_fails_fast_with_clear_error() {
+        // Prose-only spans: no labels, no detected table. Extraction must fail
+        // immediately with an actionable message instead of compiling the
+        // phantom fallback invoice schema and failing validation.
+        fn span(text: &str, y: f32) -> TextSpan {
+            TextSpan {
+                text: text.into(),
+                x0: 50.0,
+                y0: y,
+                x1: 400.0,
+                y1: y + 12.0,
+                page: Some(1),
+                font_size: 12.0,
+                is_bold: false,
+                is_italic: false,
+            }
+        }
+        let spans = vec![
+            span("This is just a paragraph of ordinary prose text.", 700.0),
+            span("It has no labels and no key value pairs at all.", 680.0),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let host = WasmHost::new();
+        let err = extract_from_spans(&host, &spans, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no extractable fields"),
+            "unexpected error: {err}"
         );
     }
 }
