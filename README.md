@@ -320,7 +320,7 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 
 ```
 Optimus/
-├── plan.md                    # Full implementation plan + status
+├── docs/first-principles-performance-plan.md  # Release plan + measurements
 ├── README.md                  # This file
 ├── Makefile                   # 60+ build/dev/test targets
 ├── optimus.toml               # Runtime configuration
