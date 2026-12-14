@@ -4,6 +4,8 @@ output ONLY a JSON object describing the fields actually present in that documen
 
 Scalar fields use {\"<snake_case_field>\": \"type\"} where type is one of: string, number, date.
 
+Nested object sections use either `{\"<section>\": {\"type\": \"object\", \"fields\": {\"<child>\": \"type\"}}}` or a plain nested JSON object `{\"<section>\": {\"<child>\": \"type\"}}`.
+
 Repeated/table fields (line items, entries, rows, transactions) use:
 {\"<snake_case_array_field>\": {\"type\": \"array\", \"columns\": {\"<exact header text>\": \"<snake_case_key>\"}}}
 
@@ -32,12 +34,12 @@ Reply with the JSON object only, no explanation, no markdown fences.";
 
 /// Exact guest API surface for codegen and fix prompts. Keeping this in the user
 /// message (not only the initial system prompt) stops fix loops from inventing
-/// variants such as `JsonValue::Object` or passing `&[&str]` where the helpers
-/// expect `&[(&str, &str)]`.
+/// wrong method signatures or passing `&[&str]` where helpers expect `&[(&str, &str)]`.
 const GUEST_API_REFERENCE: &str = "\
 Guest API (`use optimus_guest::*;`):
-- `JsonValue` has EXACTLY two variants: `Str(String)` and `Array(Vec<Vec<(String, String)>>)`.
-  There is no `Object` variant. Row objects are `Vec<(String, String)>`.
+- `parse_flat_graph_bytes(slice: &[u8]) -> Vec<FlatGraphLine>` (supports both binary OPTG and text flat graph; `parse_flat_graph(&str)` also remains supported)
+- `JsonValue` variants: `Str(String)`, `Array(Vec<Vec<(String, String)>>)`, `Object(Vec<(String, JsonValue)>)`, `List(Vec<JsonValue>)`, `Num(f64)`, `Bool(bool)`, `Null`.
+- Row objects in `JsonValue::Array` are `Vec<(String, String)>`; nested sections use `JsonValue::Object(vec![...])`.
 - `find_label_value(&graph, \"Label:\") -> Option<String>`
 - `find_label_values(&graph, &[\"A:\", \"B:\"]) -> Vec<Option<String>>`
 - `find_header(&graph, \"Header\") -> Option<&FlatGraphLine>`
@@ -119,7 +121,7 @@ Rules:
 - For key-value fields: when there are several scalar fields, call `find_label_values(&graph, &[\"Label A:\", \"Label B:\"])` once (returns a `Vec<Option<String>>` in the same order) — it builds a text index once instead of scanning the graph per field. For a single field use `find_label_value(&graph, \"Label:\")`. Both handle a standalone `Label:` span with a right-neighbor value and an inline `Label: value` span. Fall back to `find_right_of`.
 - For date-anchored transaction rows: use `find_transaction_rows(&graph, y_tol)` (anchors rows on DD-MMM-YYYY date cells, page-independent, returned top-to-bottom) then `cell_for_header(row, header)` and `row_to_object`.
 - For non-date tables (line items, product lists): use `table_rows_below(&graph, &[(\"Description\",\"description\"), (\"Amount\",\"amount\")], y_tol)`; it returns `Vec<Vec<(String, String)>>` ready for `JsonValue::Array`. Do not hand-roll header/rows logic unless a helper is insufficient.
-- `JsonValue` has only `Str(String)` and `Array(Vec<Vec<(String, String)>>)` — never construct `JsonValue::Object`.
+- `JsonValue` supports `Str(String)`, `Array(Vec<Vec<(String, String)>>)`, `Object(Vec<(String, JsonValue)>)`, `List(Vec<JsonValue>)`, `Num(f64)`, `Bool(bool)`, and `Null`.
 - The emit functions already return length-prefixed `Vec<u8>`; return `Box::into_raw(bytes.into_boxed_slice()) as *mut u8` directly. Do not call `.into_bytes()`.
 - `find_label_value` prefers a right neighbour, then a below neighbour (form-style `Bill To:` with the value on the next line), then inline `Label: value`.
 - Scalars: output JSON using `emit_json(&[(\"field1\", val1), ...])` (all values strings).
@@ -228,7 +230,7 @@ mod tests {
         let user = code_generation_user("{}", "graph", None);
         assert!(user.contains("JsonValue"));
         assert!(user.contains("table_rows_below"));
-        assert!(user.contains("no `Object` variant"));
+        assert!(user.contains("Object(Vec<(String, JsonValue)>)"));
 
         let fix = compilation_fix_user("fn extract() {}", "error[E0308]: boom");
         assert!(fix.contains("table_rows_below"));

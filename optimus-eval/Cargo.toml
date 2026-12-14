@@ -11,6 +11,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 optimus-core = { workspace = true }
 optimus-agent = { workspace = true }
+optimus-runtime = { workspace = true }
+rayon = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
 
 [lib]
 name = "optimus_eval"

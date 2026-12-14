@@ -180,6 +180,173 @@ fn cargo_wasm_build(temp_crate_dir: &Path, wasm_target_dir: &Path) -> Command {
     cmd
 }
 
+fn rustc_version_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        std::process::Command::new("rustc")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "unknown-rustc".to_string())
+    })
+}
+
+fn guest_rlib_cache_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn ensure_guest_rlib() -> Option<PathBuf> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(GUEST_SRC.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rustc_version_tag().as_bytes());
+    let key = &hasher.finalize().to_hex()[..16];
+
+    let dir = std::env::temp_dir()
+        .join("optimus-wasm-cache")
+        .join("guest_rlib")
+        .join(key);
+    let rlib_path = dir.join("liboptimus_guest.rlib");
+    if rlib_path.exists() {
+        return Some(rlib_path);
+    }
+
+    let _guard = guest_rlib_cache_lock().lock().await;
+    if rlib_path.exists() {
+        return Some(rlib_path);
+    }
+    fs::create_dir_all(&dir).ok()?;
+    let guest_rs = dir.join("optimus_guest.rs");
+    persist_bytes_atomically(&dir, &guest_rs, GUEST_SRC.as_bytes()).ok()?;
+
+    let tmp_rlib = dir.join(format!("liboptimus_guest.{}.rlib", std::process::id()));
+    let output = Command::new("rustc")
+        .arg("--crate-name")
+        .arg("optimus_guest")
+        .arg("--crate-type")
+        .arg("rlib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("-C")
+        .arg("opt-level=s")
+        .arg("-C")
+        .arg("codegen-units=1")
+        .arg("-o")
+        .arg(&tmp_rlib)
+        .arg(&guest_rs)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() || !tmp_rlib.exists() {
+        let _ = fs::remove_file(&tmp_rlib);
+        return None;
+    }
+    let bytes = fs::read(&tmp_rlib).ok()?;
+    let _ = fs::remove_file(&tmp_rlib);
+    persist_bytes_atomically(&dir, &rlib_path, &bytes).ok()?;
+    Some(rlib_path)
+}
+
+fn direct_rustc_has_required_exports(wasm_path: &Path) -> bool {
+    let Ok(bytes) = fs::read(wasm_path) else {
+        return false;
+    };
+    let Ok(module) = wasmtime::Module::new(shared_engine(), &bytes) else {
+        return false;
+    };
+    ["memory", "alloc", "extract", "free_buf"]
+        .iter()
+        .all(|name| module.get_export(name).is_some())
+}
+
+/// Compile `rust_code` to `{wasm_target_dir}/wasm32-unknown-unknown/release/{crate_name}.wasm`
+/// directly via `rustc` + cached `liboptimus_guest.rlib` when possible, falling
+/// back cleanly to `cargo_wasm_build` if direct `rustc` or its rlib/ABI checks fail.
+async fn compile_wasm_fast_or_cargo(
+    layout_id: &str,
+    temp_crate_dir: &Path,
+    wasm_target_dir: &Path,
+    rust_code: &str,
+) -> std::result::Result<std::process::Output, std::io::Error> {
+    if !rust_code.contains("mod optimus_guest") {
+        if let Some(rlib_path) = ensure_guest_rlib().await {
+            let src_dir = temp_crate_dir.join("src");
+            if fs::create_dir_all(&src_dir).is_ok() {
+                let entry_rs = src_dir.join("direct_entry.rs");
+                let direct_src = format!(
+                    "extern crate optimus_guest;\n\
+                     #[allow(unused_imports)]\n\
+                     use optimus_guest::*;\n\
+                     #[used]\n\
+                     static __OPTIMUS_KEEP_ALLOC: extern \"C\" fn(usize) -> *mut u8 = optimus_guest::alloc;\n\
+                     #[used]\n\
+                     static __OPTIMUS_KEEP_FREE_BUF: unsafe extern \"C\" fn(*mut u8, usize) = optimus_guest::free_buf;\n\
+                     {}",
+                    rust_code
+                );
+                let out_wasm = wasm_artifact_path(wasm_target_dir, layout_id);
+                if out_wasm
+                    .parent()
+                    .map(|p| fs::create_dir_all(p).is_ok())
+                    .unwrap_or(false)
+                    && fs::write(&entry_rs, direct_src).is_ok()
+                {
+                    if let Ok(output) = Command::new("rustc")
+                        .arg("--crate-name")
+                        .arg(temp_crate_name(layout_id))
+                        .arg("--crate-type")
+                        .arg("cdylib")
+                        .arg("--edition")
+                        .arg("2021")
+                        .arg("--target")
+                        .arg("wasm32-unknown-unknown")
+                        .arg("-C")
+                        .arg("opt-level=s")
+                        .arg("-C")
+                        .arg("codegen-units=1")
+                        .arg("--extern")
+                        .arg(format!("optimus_guest={}", rlib_path.display()))
+                        .arg("-o")
+                        .arg(&out_wasm)
+                        .arg(&entry_rs)
+                        .output()
+                        .await
+                    {
+                        if output.status.success() {
+                            if direct_rustc_has_required_exports(&out_wasm) {
+                                return Ok(output);
+                            }
+                            tracing::debug!(
+                                "direct rustc build lacked required ABI exports for {}; falling back to cargo",
+                                crate::display_id(layout_id)
+                            );
+                        } else {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            // Genuine code errors (not missing extern crate) return immediately.
+                            if !stderr.contains("E0463") && !stderr.contains("optimus_guest") {
+                                return Ok(output);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = prepare_temp_crate(temp_crate_dir, layout_id);
+    let src_dir = temp_crate_dir.join("src");
+    write_guest_lib(&src_dir, rust_code).map_err(std::io::Error::other)?;
+    cargo_wasm_build(temp_crate_dir, wasm_target_dir)
+        .output()
+        .await
+}
+
 /// Unique-per-layout Cargo package name. Every layout shares one
 /// `CARGO_TARGET_DIR`, so a fixed package name (`temp_wasm_module`) let one
 /// layout's build overwrite another's `*.wasm` before it was read — a silent
@@ -202,15 +369,6 @@ fn temp_crate_name(layout_id: &str) -> String {
 /// must never reach this module.
 pub(crate) fn is_canonical_layout_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Removes the previous successful artifact for `layout_id` before a recompile.
-/// Without this, a recompile that fails (new schema, compile error) leaves the
-/// old WASM + manifest in place and later extractions silently serve the stale
-/// module instead of surfacing the failure.
-fn clear_stale_artifacts(cache_dir: &Path, layout_id: &str) {
-    let _ = fs::remove_file(cache_dir.join(format!("{}.wasm", layout_id)));
-    let _ = fs::remove_dir_all(cache_dir.join(layout_id));
 }
 
 /// Path of the wasm artifact produced for `layout_id` in the shared target dir.
@@ -421,7 +579,7 @@ fn make_failure(
 /// v5 adds `table_rows_below` with footer/cell-assignment guards; v6 binds
 /// `manifest.json` to the exact `.wasm` bytes via `wasm_blake3`; v7 rejects
 /// label-like neighbours (trailing colon) as values in `find_label_value`.
-pub const CACHE_VERSION: u32 = 7;
+pub const CACHE_VERSION: u32 = 8;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`
@@ -576,6 +734,73 @@ pub async fn compile_extraction_logic_detailed(
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
     progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
 ) -> std::result::Result<CompilationResult, CompilationFailure> {
+    compile_extraction_logic_detailed_inner(
+        layout_id,
+        graph,
+        precomputed_flat_graph,
+        schema,
+        cache_dir,
+        config,
+        provider,
+        cost_tracker,
+        history,
+        event_tx,
+        progress_tx,
+        true,
+    )
+    .await
+}
+
+/// Like `compile_extraction_logic_detailed`, but checks under the per-layout and
+/// cross-process locks whether a sibling just published a valid matching cache
+/// entry before running codegen / `cargo build`.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, fields(layout_id = %layout_id))]
+pub async fn compile_extraction_logic_if_missing(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    precomputed_flat_graph: Option<&str>,
+    schema: &str,
+    cache_dir: &Path,
+    config: &CompilationConfig,
+    provider: Option<&dyn LlmProvider>,
+    cost_tracker: &mut CostTracker,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+    progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
+) -> std::result::Result<CompilationResult, CompilationFailure> {
+    compile_extraction_logic_detailed_inner(
+        layout_id,
+        graph,
+        precomputed_flat_graph,
+        schema,
+        cache_dir,
+        config,
+        provider,
+        cost_tracker,
+        history,
+        event_tx,
+        progress_tx,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compile_extraction_logic_detailed_inner(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    precomputed_flat_graph: Option<&str>,
+    schema: &str,
+    cache_dir: &Path,
+    config: &CompilationConfig,
+    provider: Option<&dyn LlmProvider>,
+    cost_tracker: &mut CostTracker,
+    history: Option<&LlmCallHistory>,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
+    progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<CompileProgressEvent>>,
+    force_recompile: bool,
+) -> std::result::Result<CompilationResult, CompilationFailure> {
     // Validate *before* the per-layout mutex: a non-canonical id must never
     // insert a permanent entry into the process-local lock map. This is also the
     // single layout-id guard for every cache path the compiler writes.
@@ -609,8 +834,7 @@ pub async fn compile_extraction_logic_detailed(
     // the cache root; sweep it once per compile. No lock is needed: the
     // `STALE_TEMP_MAX_AGE` age gate protects other layouts' in-flight staging
     // files, and concurrent sweeps only race on `remove_file` errors, which are
-    // ignored. The per-layout artifact dir is cleared by
-    // `clear_stale_artifacts`, so one scan of the root is enough.
+    // ignored.
     optimus_core::sweep_stale_temp_files(cache_dir, optimus_core::STALE_TEMP_MAX_AGE);
     // Serializes this layout against other *processes* (CLI vs desktop app) that
     // would otherwise share the layout-keyed scratch crate and artifact paths.
@@ -640,8 +864,32 @@ pub async fn compile_extraction_logic_detailed(
                 ));
             }
         };
-    // A requested compile supersedes any previous artifact for this layout.
-    clear_stale_artifacts(cache_dir, layout_id);
+    // Keep the published extractor available while a replacement is built.
+    if !force_recompile {
+        if let Ok(wasm_bytes) = fs::read(cache_dir.join(format!("{}.wasm", layout_id))) {
+            if let Ok(manifest) = crate::read_bound_manifest(layout_id, cache_dir, &wasm_bytes) {
+                if crate::schemas_match(schema, &manifest.schema)
+                    && wasmtime::Module::new(shared_engine(), &wasm_bytes)
+                        .is_ok_and(|m| m.get_export("extract").is_some())
+                {
+                    let source_code =
+                        fs::read_to_string(cache_dir.join(layout_id).join("source.rs"))
+                            .unwrap_or_default();
+                    let attempts = load_compile_attempts(layout_id, cache_dir);
+                    tracing::info!(
+                        "single-flight cache hit after lock for layout {}",
+                        crate::display_id(layout_id)
+                    );
+                    return Ok(CompilationResult {
+                        wasm_bytes,
+                        source_code,
+                        manifest,
+                        attempts,
+                    });
+                }
+            }
+        }
+    }
     let wasm_target_dir = cache_dir.join("wasm_target");
     let flat_graph = match precomputed_flat_graph {
         Some(fg) => fg.to_string(),
@@ -688,11 +936,10 @@ pub async fn compile_extraction_logic_detailed(
     let mut total_usage = init_usage.clone();
 
     let rs_path = cache_dir.join(format!("temp_{}.rs", layout_id));
-    let wasm_path = cache_dir.join(format!("temp_{}.wasm", layout_id));
     let temp_crate_dir = cache_dir.join(format!("temp_crate_{}", layout_id));
 
     let _guard = TempArtifactGuard {
-        paths: vec![rs_path.clone(), wasm_path.clone()],
+        paths: vec![rs_path.clone()],
         dirs: vec![temp_crate_dir.clone()],
     };
 
@@ -717,7 +964,7 @@ pub async fn compile_extraction_logic_detailed(
         config.retry_backoff_ms,
     );
     let mut backoff_ms = config.retry_backoff_ms;
-    loop {
+    let (mut wasm_bytes, mut module) = loop {
         // Guard against *further* spend. `per_layout` already includes every call
         // so far (the initial codegen was recorded above), so pass a zero delta.
         // Previously `total_usage` — the same accumulated total — was passed as
@@ -755,19 +1002,13 @@ pub async fn compile_extraction_logic_detailed(
                 ));
             }
 
-            let src_dir = temp_crate_dir.join("src");
-            if let Err(e) = write_guest_lib(&src_dir, &rust_code) {
-                return Err(make_failure(
-                    e.to_string(),
-                    rust_code,
-                    last_stderr,
-                    attempts,
-                ));
-            }
-
-            let output = match cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
-                .output()
-                .await
+            let output = match compile_wasm_fast_or_cargo(
+                layout_id,
+                &temp_crate_dir,
+                &wasm_target_dir,
+                &rust_code,
+            )
+            .await
             {
                 Ok(out) => out,
                 Err(e) => {
@@ -817,24 +1058,15 @@ pub async fn compile_extraction_logic_detailed(
             if output.status.success() {
                 let compiled_wasm = wasm_artifact_path(&wasm_target_dir, layout_id);
                 match fs::read(&compiled_wasm) {
-                    Ok(bytes) => match wasm_exports(&bytes) {
-                        Ok(exports) if exports.iter().any(|e| e == "extract") => {
+                    Ok(bytes) => match wasmtime::Module::new(shared_engine(), &bytes) {
+                        Ok(module) if module.get_export("extract").is_some() => {
                             tracing::info!(
-                                "cargo build OK → attempt {}/{}, {:.2}s, wasm={} bytes, exports={}",
+                                "cargo build OK → attempt {}/{}, {:.2}s, wasm={} bytes",
                                 compile_attempts,
                                 config.max_compile_retries,
                                 elapsed.as_secs_f64(),
                                 bytes.len(),
-                                exports.join(","),
                             );
-                            if let Err(e) = fs::write(&wasm_path, bytes) {
-                                return Err(make_failure(
-                                    e.to_string(),
-                                    rust_code,
-                                    last_stderr,
-                                    attempts,
-                                ));
-                            }
                             record_attempt(
                                 &mut attempts,
                                 compile_attempts,
@@ -854,9 +1086,13 @@ pub async fn compile_extraction_logic_detailed(
                                     stderr,
                                 },
                             );
-                            break;
+                            break (bytes, module);
                         }
-                        Ok(exports) => {
+                        Ok(module) => {
+                            let exports: Vec<_> = module
+                                .exports()
+                                .map(|export| export.name().to_owned())
+                                .collect();
                             tracing::warn!(
                                 "cargo build OK but wasm lacks 'extract' export → attempt {}/{}, exports={:?}",
                                 compile_attempts,
@@ -929,7 +1165,6 @@ pub async fn compile_extraction_logic_detailed(
 
         if compile_attempts >= config.max_compile_retries {
             let _ = fs::remove_file(&rs_path);
-            let _ = fs::remove_file(&wasm_path);
             tracing::error!("Compilation failed after {} attempts", compile_attempts);
             return Err(make_failure(
                 format!(
@@ -974,7 +1209,7 @@ pub async fn compile_extraction_logic_detailed(
                 fixed_code.len(),
                 usage.estimated_cost_cents as f64 / 100.0,
             );
-            rust_code = fixed_code;
+            rust_code = codegen::extract_code_block(&fixed_code);
             total_usage.add(&usage);
             cost_tracker.record(layout_id, &usage);
             record_attempt(
@@ -996,7 +1231,6 @@ pub async fn compile_extraction_logic_detailed(
             );
         } else {
             let _ = fs::remove_file(&rs_path);
-            let _ = fs::remove_file(&wasm_path);
             tracing::error!("Compilation failed and no LLM provider available");
             return Err(make_failure(
                 format!("Compilation failed and no LLM provider for fix: {}", stderr),
@@ -1008,18 +1242,6 @@ pub async fn compile_extraction_logic_detailed(
 
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         backoff_ms *= 2;
-    }
-
-    let mut wasm_bytes = match fs::read(&wasm_path) {
-        Ok(b) => b,
-        Err(e) => {
-            return Err(make_failure(
-                e.to_string(),
-                rust_code,
-                last_stderr,
-                attempts,
-            ));
-        }
     };
 
     // === EXTRACTION VALIDATION LOOP ===
@@ -1032,6 +1254,7 @@ pub async fn compile_extraction_logic_detailed(
     // (e.g. the model dropped `#[no_mangle]`). Surface that as the next
     // runtime error instead of executing stale bytes or silently retrying.
     let mut pending_recompile_error: Option<String> = None;
+    let validated_plan: Option<crate::ir::ExtractionPlan>;
     loop {
         // Extraction fixes are LLM calls too. Without this guard the loop could
         // spend unbounded money before its retry counter tripped; only the
@@ -1053,16 +1276,17 @@ pub async fn compile_extraction_logic_detailed(
         let val_start = Instant::now();
 
         let exec_error: Option<String>;
-        let output_json = if let Some(err) = pending_recompile_error.take() {
+        let recompile_error = pending_recompile_error.take();
+        let output_json = if let Some(err) = &recompile_error {
             tracing::warn!(
                 "fix recompile produced no usable module for {}: {}",
                 crate::display_id(layout_id),
                 err
             );
-            exec_error = Some(err);
+            exec_error = Some(err.clone());
             String::new()
         } else {
-            match run_wasm_module(&wasm_bytes, &flat_graph) {
+            match run_wasm_module(&module, &flat_graph) {
                 Ok(json) => {
                     exec_error = None;
                     json
@@ -1099,7 +1323,6 @@ pub async fn compile_extraction_logic_detailed(
                             },
                         );
                         let _ = fs::remove_file(&rs_path);
-                        let _ = fs::remove_file(&wasm_path);
                         return Err(make_failure(
                             format!(
                                 "WASM execution failed after {} extraction attempts: {}",
@@ -1133,46 +1356,83 @@ pub async fn compile_extraction_logic_detailed(
                 if schema_matches(val, &schema_fields)
                     && !extraction_is_empty(val, &schema_fields, expects_rows)
                 {
-                    let duration_ms = val_start.elapsed().as_millis() as u64;
-                    record_attempt(
-                        &mut attempts,
-                        extraction_attempts,
-                        "validation",
-                        duration_ms,
-                        true,
-                        "",
-                        &rust_code,
+                    // Tier-1 eligibility: a declarative plan may only be
+                    // published when it exactly reproduces the WASM output on
+                    // both the onboarding sample and the counterfactual-mutated
+                    // graph. Otherwise extraction stays on WASM.
+                    let candidate_plan = crate::ir::try_compile_plan(schema)
+                        .filter(|plan| plan.parity_matches(graph, val));
+                    match validate_perturbation(
+                        &module,
+                        &flat_graph,
+                        graph,
+                        val,
+                        &schema_fields,
+                        expects_rows,
+                        candidate_plan.as_ref(),
+                    ) {
+                        Err(perturb_err) => {
+                            tracing::warn!(
+                                "Perturbation validation rejected candidate: {}",
+                                perturb_err
+                            );
+                            val_detail = Some(perturb_err);
+                        }
+                        Ok(plan_verified) => {
+                            validated_plan =
+                                candidate_plan.filter(|_| plan_verified).map(|mut plan| {
+                                    plan.bind_to_wasm(&wasm_bytes);
+                                    plan
+                                });
+                            if validated_plan.is_some() {
+                                tracing::debug!(
+                                    "Tier-1 ExtractionPlan verified for {}",
+                                    crate::display_id(layout_id)
+                                );
+                            }
+                            let duration_ms = val_start.elapsed().as_millis() as u64;
+                            record_attempt(
+                                &mut attempts,
+                                extraction_attempts,
+                                "validation",
+                                duration_ms,
+                                true,
+                                "",
+                                &rust_code,
+                            );
+                            emit_progress(
+                                progress_tx,
+                                CompileProgressEvent::ValidationAttempt {
+                                    attempt: extraction_attempts,
+                                    max_attempts: config.max_extraction_retries,
+                                    success: true,
+                                    detail: format!("{} fields matched", schema_fields.len()),
+                                },
+                            );
+                            tracing::info!(
+                                "extraction OK → {} fields matched after {} validation attempts",
+                                schema_fields.len(),
+                                extraction_attempts,
+                            );
+                            break;
+                        }
+                    }
+                } else {
+                    let missing: Vec<String> = schema_fields
+                        .iter()
+                        .filter(|f| !field_matches(val, f))
+                        .map(|f| f.name.clone())
+                        .collect();
+                    let is_empty = extraction_is_empty(val, &schema_fields, expects_rows);
+                    let detail = format!(
+                        "missing fields: {:?}, empty={}, got: {}",
+                        missing,
+                        is_empty,
+                        truncate_chars(&output_json, 200),
                     );
-                    emit_progress(
-                        progress_tx,
-                        CompileProgressEvent::ValidationAttempt {
-                            attempt: extraction_attempts,
-                            max_attempts: config.max_extraction_retries,
-                            success: true,
-                            detail: format!("{} fields matched", schema_fields.len()),
-                        },
-                    );
-                    tracing::info!(
-                        "extraction OK → {} fields matched after {} validation attempts",
-                        schema_fields.len(),
-                        extraction_attempts,
-                    );
-                    break;
+                    tracing::debug!("Extraction validation: {}", detail);
+                    val_detail = Some(detail);
                 }
-                let missing: Vec<String> = schema_fields
-                    .iter()
-                    .filter(|f| !field_matches(val, f))
-                    .map(|f| f.name.clone())
-                    .collect();
-                let is_empty = extraction_is_empty(val, &schema_fields, expects_rows);
-                let detail = format!(
-                    "missing fields: {:?}, empty={}, got: {}",
-                    missing,
-                    is_empty,
-                    truncate_chars(&output_json, 200),
-                );
-                tracing::debug!("Extraction validation: {}", detail);
-                val_detail = Some(detail);
             } else if let Err(ref e) = parsed {
                 val_detail = Some(format!(
                     "invalid JSON output ({}): {}",
@@ -1211,27 +1471,22 @@ pub async fn compile_extraction_logic_detailed(
         // produced JSON that doesn't match the schema. Runtime crashes get the
         // actual wasm error so the LLM can repair the code instead of us
         // silently recompiling identical bytes.
-        let fix_prompt = if let Some(err) = &exec_error {
+        let fix_prompt = if let Some(err) = &recompile_error {
+            templates::compilation_fix_user(&rust_code, err)
+        } else if let Some(err) = &exec_error {
             templates::extraction_runtime_fix_user(&rust_code, schema, err)
-        } else if !output_json.is_empty() {
-            templates::extraction_fix_user(&rust_code, schema, &output_json)
+        } else if output_json.is_empty() {
+            templates::extraction_runtime_fix_user(
+                &rust_code,
+                schema,
+                "guest returned empty output",
+            )
         } else {
-            let _ = fs::remove_file(&rs_path);
-            let _ = fs::remove_file(&wasm_path);
-            return Err(make_failure(
-                format!(
-                    "Extraction produced no output after {} attempts",
-                    extraction_attempts
-                ),
-                rust_code,
-                last_stderr,
-                attempts,
-            ));
+            templates::extraction_fix_user(&rust_code, schema, &output_json)
         };
 
         if extraction_attempts >= config.max_extraction_retries {
             let _ = fs::remove_file(&rs_path);
-            let _ = fs::remove_file(&wasm_path);
             let got = if output_json.is_empty() {
                 exec_error.as_deref().unwrap_or("no output").to_string()
             } else {
@@ -1256,36 +1511,45 @@ pub async fn compile_extraction_logic_detailed(
             );
             tracing::debug!("Extraction fix prompt ({} chars)", fix_prompt.len());
             let fix_start = Instant::now();
-            let (fixed_code, usage) = record_llm_call(
-                llm,
-                LlmCallType::ExtractionFix,
-                templates::EXTRACTION_FIX_SYSTEM,
-                &fix_prompt,
-                history,
-                event_tx,
-            )
-            .await
-            .map_err(|e| {
-                make_failure(
-                    e.to_string(),
-                    rust_code.clone(),
-                    last_stderr.clone(),
-                    attempts.clone(),
+            let (call_type, system, phase, attempt_phase) = if recompile_error.is_some() {
+                (
+                    LlmCallType::CompilationFix,
+                    templates::COMPILATION_FIX_SYSTEM,
+                    "compile",
+                    "compile_fix",
                 )
-            })?;
+            } else {
+                (
+                    LlmCallType::ExtractionFix,
+                    templates::EXTRACTION_FIX_SYSTEM,
+                    "extraction",
+                    "extraction_fix",
+                )
+            };
+            let (fixed_code, usage) =
+                record_llm_call(llm, call_type, system, &fix_prompt, history, event_tx)
+                    .await
+                    .map_err(|e| {
+                        make_failure(
+                            e.to_string(),
+                            rust_code.clone(),
+                            last_stderr.clone(),
+                            attempts.clone(),
+                        )
+                    })?;
             let fix_duration_ms = fix_start.elapsed().as_millis() as u64;
             tracing::info!(
                 "LLM fix returned: {} bytes | cost=${:.4}",
                 fixed_code.len(),
                 usage.estimated_cost_cents as f64 / 100.0,
             );
-            rust_code = fixed_code;
+            rust_code = codegen::extract_code_block(&fixed_code);
             total_usage.add(&usage);
             cost_tracker.record(layout_id, &usage);
             record_attempt(
                 &mut attempts,
                 extraction_attempts,
-                "extraction_fix",
+                attempt_phase,
                 fix_duration_ms,
                 true,
                 "",
@@ -1294,7 +1558,7 @@ pub async fn compile_extraction_logic_detailed(
             emit_progress(
                 progress_tx,
                 CompileProgressEvent::LlmFix {
-                    phase: "extraction".into(),
+                    phase: phase.into(),
                     attempt: extraction_attempts,
                     code: rust_code.clone(),
                 },
@@ -1333,21 +1597,13 @@ pub async fn compile_extraction_logic_detailed(
             ));
         }
         let temp_crate_dir = cache_dir.join(format!("temp_crate_{}", layout_id));
-        let src_dir = temp_crate_dir.join("src");
-        if let Err(e) = fs::create_dir_all(&src_dir)
-            .and_then(|_| write_guest_lib(&src_dir, &rust_code).map_err(std::io::Error::other))
-        {
-            return Err(make_failure(
-                e.to_string(),
-                rust_code,
-                last_stderr,
-                attempts,
-            ));
-        }
-
-        let output = match cargo_wasm_build(&temp_crate_dir, &wasm_target_dir)
-            .output()
-            .await
+        let output = match compile_wasm_fast_or_cargo(
+            layout_id,
+            &temp_crate_dir,
+            &wasm_target_dir,
+            &rust_code,
+        )
+        .await
         {
             Ok(out) => out,
             Err(e) => {
@@ -1410,7 +1666,6 @@ pub async fn compile_extraction_logic_detailed(
             // The loop head already counts this attempt; do not double-count.
             if extraction_attempts >= config.max_extraction_retries {
                 let _ = fs::remove_file(&rs_path);
-                let _ = fs::remove_file(&wasm_path);
                 return Err(make_failure(
                     format!("Recompilation for fix failed: {}", rec_stderr),
                     rust_code,
@@ -1418,6 +1673,7 @@ pub async fn compile_extraction_logic_detailed(
                     attempts,
                 ));
             }
+            pending_recompile_error = Some(rec_stderr);
             continue;
         }
 
@@ -1442,16 +1698,8 @@ pub async fn compile_extraction_logic_detailed(
                 return Err(make_failure(msg, rust_code, last_stderr, attempts));
             }
         };
-        match wasm_exports(&bytes) {
-            Ok(exports) if exports.iter().any(|e| e == "extract") => {
-                if let Err(e) = fs::write(&wasm_path, &bytes) {
-                    return Err(make_failure(
-                        e.to_string(),
-                        rust_code,
-                        last_stderr,
-                        attempts,
-                    ));
-                }
+        match wasmtime::Module::new(shared_engine(), &bytes) {
+            Ok(recompiled) if recompiled.get_export("extract").is_some() => {
                 record_attempt(
                     &mut attempts,
                     extraction_attempts,
@@ -1471,9 +1719,13 @@ pub async fn compile_extraction_logic_detailed(
                         stderr: rec_stderr,
                     },
                 );
-                wasm_bytes = bytes;
+                (wasm_bytes, module) = (bytes, recompiled);
             }
-            Ok(exports) => {
+            Ok(recompiled) => {
+                let exports: Vec<_> = recompiled
+                    .exports()
+                    .map(|export| export.name().to_owned())
+                    .collect();
                 // Keep the previous module in `wasm_bytes`; the next loop
                 // iteration feeds this error to the LLM instead of executing a
                 // module that can never be called.
@@ -1532,32 +1784,11 @@ pub async fn compile_extraction_logic_detailed(
         }
     }
 
-    // Persist artifacts
-    let final_wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
-    if let Err(e) = persist_bytes_atomically(cache_dir, &final_wasm_path, &wasm_bytes) {
-        return Err(make_failure(
-            e.to_string(),
-            rust_code,
-            last_stderr,
-            attempts,
-        ));
-    }
-
     let artifact_dir = cache_dir.join(layout_id);
-    if let Err(e) = fs::create_dir_all(&artifact_dir) {
-        tracing::warn!("Failed to create artifact dir {:?}: {}", artifact_dir, e);
-    }
-    // Atomic like the other artifacts: a torn `source.rs` would be shown (and
-    // copied) by the Code & Compiler tab as if it were the compiled source.
-    let source_path = artifact_dir.join("source.rs");
-    if let Err(e) = persist_bytes_atomically(&artifact_dir, &source_path, rust_code.as_bytes()) {
-        tracing::warn!("Failed to write source.rs to {:?}: {}", source_path, e);
-    }
-
     let manifest = LayoutManifest {
         layout_id: layout_id.to_string(),
         schema: schema.to_string(),
-        flat_graph: flat_graph.clone(),
+        flat_graph,
         model: model_name.clone(),
         compile_attempts,
         extraction_attempts,
@@ -1566,25 +1797,51 @@ pub async fn compile_extraction_logic_detailed(
         created_at: chrono::Utc::now().to_rfc3339(),
         cache_version: CACHE_VERSION,
     };
-    let manifest_path = artifact_dir.join("manifest.json");
-    match manifest_json(&manifest, &wasm_bytes) {
-        Some(json) => {
-            // The manifest is the cache-validity gate: publish it atomically so a
-            // torn write cannot strand a valid `.wasm` behind an unparsable
-            // manifest and force an LLM recompile on every run.
-            if let Err(e) = persist_bytes_atomically(&artifact_dir, &manifest_path, json.as_bytes())
-            {
-                tracing::warn!(
-                    "Failed to write manifest.json to {:?}: {}",
-                    manifest_path,
-                    e
-                );
+    let publish = (|| -> Result<()> {
+        let json = manifest_json(&manifest, &wasm_bytes)
+            .ok_or_else(|| anyhow!("could not serialize layout manifest"))?;
+        fs::create_dir_all(&artifact_dir)?;
+        let wasm_path = cache_dir.join(format!("{layout_id}.wasm"));
+        persist_bytes_atomically(cache_dir, &wasm_path, &wasm_bytes)?;
+        let manifest_path = artifact_dir.join("manifest.json");
+        // Readers verify that this manifest is bound to the executable bytes.
+        persist_bytes_atomically(&artifact_dir, &manifest_path, json.as_bytes())?;
+
+        // Also store schema-keyed variant artifacts so multiple approved schemas
+        // on the same layout coexist without clobbering each other.
+        let schema_hash = normalized_schema_hash(schema);
+        let variants_dir = artifact_dir.join("variants");
+        fs::create_dir_all(&variants_dir)?;
+        let variant_wasm = variants_dir.join(format!("{schema_hash}.wasm"));
+        persist_bytes_atomically(&variants_dir, &variant_wasm, &wasm_bytes)?;
+        let variant_manifest = variants_dir.join(format!("{schema_hash}.manifest.json"));
+        persist_bytes_atomically(&variants_dir, &variant_manifest, json.as_bytes())?;
+
+        if let Some(plan) = validated_plan.as_ref() {
+            if let Err(e) = crate::ir::persist_plan(layout_id, cache_dir, plan) {
+                tracing::warn!("Failed to persist ExtractionPlan for {layout_id}: {e}");
             }
+            if let Err(e) = crate::ir::persist_variant_plan(layout_id, cache_dir, plan) {
+                tracing::warn!("Failed to persist variant ExtractionPlan for {layout_id}: {e}");
+            }
+        } else {
+            crate::ir::remove_plans(layout_id, cache_dir, schema);
         }
-        None => tracing::warn!(
-            "Failed to serialize manifest.json for layout {}",
-            crate::display_id(layout_id)
-        ),
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        return Err(make_failure(
+            format!("could not publish layout {layout_id}: {error}"),
+            rust_code,
+            last_stderr,
+            attempts,
+        ));
+    }
+
+    let source_path = artifact_dir.join("source.rs");
+    if let Err(error) = persist_bytes_atomically(&artifact_dir, &source_path, rust_code.as_bytes())
+    {
+        tracing::warn!("Failed to write source.rs to {source_path:?}: {error}");
     }
     persist_compile_attempts(&artifact_dir, &attempts);
 
@@ -1664,6 +1921,218 @@ fn manifest_json(manifest: &LayoutManifest, wasm_bytes: &[u8]) -> Option<String>
     serde_json::to_string_pretty(&value).ok()
 }
 
+pub fn normalized_schema_hash(schema: &str) -> String {
+    let canonical = serde_json::from_str::<serde_json::Value>(schema)
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| schema.trim().to_string());
+    blake3::hash(canonical.as_bytes()).to_hex().to_string()
+}
+
+fn collect_extracted_leaf_values(
+    val: &serde_json::Value,
+    fields: &[codegen::SchemaField],
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    for f in fields {
+        let path = if prefix.is_empty() {
+            f.name.clone()
+        } else {
+            format!("{prefix}.{}", f.name)
+        };
+        match f.field_type.as_str() {
+            "array" => {}
+            "object" => {
+                if let Some(child) = val.get(&f.name) {
+                    collect_extracted_leaf_values(child, &f.children, &path, out);
+                }
+            }
+            _ => {
+                if let Some(s) = val.get(&f.name).and_then(|v| v.as_str()) {
+                    let t = s.trim();
+                    if t.len() >= 2 && !t.eq_ignore_ascii_case("unknown") {
+                        out.push((path, t.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn perturb_value_like(orig: &str, idx: usize) -> String {
+    let t = orig.trim();
+    if t.starts_with('$')
+        && t[1..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    {
+        return format!("${}.99", 9100 + idx);
+    }
+    if t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' {
+        return format!("209{}-12-{:02}", idx % 9, 10 + (idx % 18));
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return format!("{}", 9100 + idx);
+    }
+    format!("OPT_PERTURB_{idx}")
+}
+
+fn perturb_flat_graph(flat_graph: &str, substitutions: &[(String, String)]) -> (String, usize) {
+    let mut replaced = 0usize;
+    let mut out = String::with_capacity(flat_graph.len() + 64);
+    for line in flat_graph.lines() {
+        let parts: Vec<&str> = line.splitn(9, '|').collect();
+        if parts.len() < 5 {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut rebuilt: Vec<String> = parts.iter().map(|p| (*p).to_string()).collect();
+        for field in rebuilt.iter_mut().take(5) {
+            let trimmed = field.trim();
+            if trimmed == "None" || trimmed.is_empty() {
+                continue;
+            }
+            // Do not mutate pure `Label:` tokens themselves.
+            if trimmed.ends_with(':') {
+                continue;
+            }
+            let mut replacement: Option<String> = None;
+            for (orig, rep) in substitutions {
+                if trimmed == orig {
+                    replacement = Some(rep.clone());
+                    break;
+                }
+            }
+            if replacement.is_none() {
+                if let Some(colon) = trimmed.find(':') {
+                    let label_part = &trimmed[..=colon];
+                    let val_part = trimmed[colon + 1..].trim();
+                    for (orig, rep) in substitutions {
+                        if val_part == orig {
+                            replacement = Some(format!("{label_part} {rep}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(rep) = replacement {
+                *field = rep;
+                replaced += 1;
+            }
+        }
+        out.push_str(&rebuilt.join("|"));
+        out.push('\n');
+    }
+    (out, replaced)
+}
+
+fn lookup_nested_str<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a str> {
+    let mut cur = val;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    cur.as_str()
+}
+
+fn substitute_span_text(text: &str, substitutions: &[(String, String)]) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed == "None" || trimmed.is_empty() || trimmed.ends_with(':') {
+        return None;
+    }
+    for (orig, rep) in substitutions {
+        if trimmed == orig {
+            return Some(rep.clone());
+        }
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let label_part = &trimmed[..=colon];
+        let val_part = trimmed[colon + 1..].trim();
+        for (orig, rep) in substitutions {
+            if val_part == orig {
+                return Some(format!("{label_part} {rep}"));
+            }
+        }
+    }
+    None
+}
+
+fn perturb_spatial_graph(
+    graph: &optimus_core::SpatialGraph,
+    substitutions: &[(String, String)],
+) -> optimus_core::SpatialGraph {
+    let mut twin = graph.clone();
+    for node in &mut twin.nodes {
+        if let Some(replacement) = substitute_span_text(&node.span.text, substitutions) {
+            node.span.text = replacement;
+        }
+    }
+    twin
+}
+
+/// Counterfactual validation oracle: mutates sample scalar values in a twin
+/// flat graph and re-runs the compiled WASM module to reject hardcoded literals.
+/// Also checks optional Tier-1 [`ExtractionPlan`] exact parity on the mutated
+/// graph; the returned bool is true only when the plan matches every value.
+#[allow(clippy::too_many_arguments)]
+fn validate_perturbation(
+    module: &wasmtime::Module,
+    flat_graph: &str,
+    graph: &optimus_core::SpatialGraph,
+    sample_val: &serde_json::Value,
+    fields: &[codegen::SchemaField],
+    expects_rows: bool,
+    plan: Option<&crate::ir::ExtractionPlan>,
+) -> std::result::Result<bool, String> {
+    let mut leaf_values = Vec::new();
+    collect_extracted_leaf_values(sample_val, fields, "", &mut leaf_values);
+    if leaf_values.is_empty() {
+        return Ok(false);
+    }
+    let substitutions: Vec<(String, String)> = leaf_values
+        .iter()
+        .enumerate()
+        .map(|(i, (_, orig))| (orig.clone(), perturb_value_like(orig, i)))
+        .collect();
+    let (perturbed_graph, hits) = perturb_flat_graph(flat_graph, &substitutions);
+    if hits == 0 {
+        return Ok(false);
+    }
+
+    let perturbed_out = run_wasm_module(module, &perturbed_graph)
+        .map_err(|e| format!("Perturbation validation runtime failure: {e}"))?;
+    let perturbed_val: serde_json::Value = serde_json::from_str(&perturbed_out)
+        .map_err(|e| format!("Perturbation validation produced invalid JSON: {e}"))?;
+
+    if !schema_matches(&perturbed_val, fields)
+        || extraction_is_empty(&perturbed_val, fields, expects_rows)
+    {
+        return Err(
+            "Perturbation validation failed: extractor did not generalize to mutated values"
+                .to_string(),
+        );
+    }
+
+    for ((field_path, orig), (_, rep)) in leaf_values.iter().zip(substitutions.iter()) {
+        if let Some(got) = lookup_nested_str(&perturbed_val, field_path) {
+            if got.trim() == orig {
+                return Err(format!(
+                    "Perturbation validation failed: extractor hardcoded sample value `{orig}` for `{field_path}` after document value changed to `{rep}`; resolve dynamically from graph"
+                ));
+            }
+        }
+    }
+    let plan_parity = match plan {
+        Some(plan) => {
+            let perturbed_spatial = perturb_spatial_graph(graph, &substitutions);
+            plan.parity_matches(&perturbed_spatial, &perturbed_val)
+        }
+        None => false,
+    };
+    Ok(plan_parity)
+}
+
 fn persist_compile_attempts(artifact_dir: &Path, attempts: &[CompileAttemptLog]) {
     if let Ok(json) = serde_json::to_string_pretty(attempts) {
         // Atomic so a torn write cannot silently parse as "no attempts" and blank
@@ -1690,10 +2159,13 @@ pub fn load_compile_attempts(layout_id: &str, cache_dir: &Path) -> Vec<CompileAt
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// Returns true when every scalar field is present and every array field is a
-/// non-empty array whose rows contain all declared column keys.
+/// Checks that the output exposes exactly the requested keys, plus optional confidence.
 fn schema_matches(val: &serde_json::Value, fields: &[codegen::SchemaField]) -> bool {
-    fields.iter().all(|f| field_matches(val, f))
+    val.as_object().is_some_and(|object| {
+        fields.is_empty()
+            || (object.len() - usize::from(object.contains_key("_confidence")) == fields.len()
+                && fields.iter().all(|f| field_matches(val, f)))
+    })
 }
 
 /// True when every scalar field came back as the guest's "Unknown"/empty
@@ -1703,59 +2175,108 @@ fn schema_matches(val: &serde_json::Value, fields: &[codegen::SchemaField]) -> b
 ///
 /// Array fields are ignored: a statement may legitimately have zero rows. An
 /// all-array or empty schema is likewise accepted (nothing to be empty about).
+fn collect_scalar_leaves<'a>(
+    val: &'a serde_json::Value,
+    fields: &'a [codegen::SchemaField],
+    any_present: &mut bool,
+    all_unknown: &mut bool,
+) {
+    for f in fields {
+        match f.field_type.as_str() {
+            "array" => {}
+            "object" => {
+                if let Some(child_val) = val.get(&f.name) {
+                    collect_scalar_leaves(child_val, &f.children, any_present, all_unknown);
+                }
+            }
+            _ => {
+                *any_present = true;
+                let unknown = match val.get(&f.name) {
+                    Some(serde_json::Value::String(s)) => {
+                        let t = s.trim();
+                        t.is_empty() || t.eq_ignore_ascii_case("unknown")
+                    }
+                    Some(serde_json::Value::Null) | None => true,
+                    Some(_) => false,
+                };
+                if !unknown {
+                    *all_unknown = false;
+                }
+            }
+        }
+    }
+}
+
+fn collect_array_fields<'a>(
+    val: &'a serde_json::Value,
+    fields: &'a [codegen::SchemaField],
+    any_array: &mut bool,
+    any_non_empty: &mut bool,
+) {
+    for f in fields {
+        match f.field_type.as_str() {
+            "array" => {
+                *any_array = true;
+                if matches!(
+                    val.get(&f.name),
+                    Some(serde_json::Value::Array(items)) if !items.is_empty()
+                ) {
+                    *any_non_empty = true;
+                }
+            }
+            "object" => {
+                if let Some(child_val) = val.get(&f.name) {
+                    collect_array_fields(child_val, &f.children, any_array, any_non_empty);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn extraction_is_empty(
     val: &serde_json::Value,
     fields: &[codegen::SchemaField],
     expects_rows: bool,
 ) -> bool {
-    // The detectors found tabular rows but the module returned none: treat as a
-    // failed extraction so it is not cached as a "successful" empty extractor.
-    // When the schema declares array fields, the rows are the primary signal:
-    // if any array has items the extraction is meaningful even when every scalar
-    // came back as "Unknown" (common for transaction statements).
     if expects_rows {
-        let arrays: Vec<&codegen::SchemaField> =
-            fields.iter().filter(|f| f.field_type == "array").collect();
-        if !arrays.is_empty() {
-            return !arrays.iter().any(|f| {
-                matches!(
-                    val.get(&f.name),
-                    Some(serde_json::Value::Array(items)) if !items.is_empty()
-                )
-            });
+        let mut any_array = false;
+        let mut any_non_empty = false;
+        collect_array_fields(val, fields, &mut any_array, &mut any_non_empty);
+        if any_array {
+            return !any_non_empty;
         }
     }
 
-    let scalars: Vec<&codegen::SchemaField> =
-        fields.iter().filter(|f| f.field_type != "array").collect();
-    if scalars.is_empty() {
-        return false;
-    }
-    scalars.iter().all(|f| match val.get(&f.name) {
-        Some(serde_json::Value::String(s)) => {
-            let t = s.trim();
-            t.is_empty() || t.eq_ignore_ascii_case("unknown")
-        }
-        Some(serde_json::Value::Null) | None => true,
-        // Any non-string scalar counts as an extracted value.
-        Some(_) => false,
-    })
+    let mut any_scalar = false;
+    let mut all_unknown = true;
+    collect_scalar_leaves(val, fields, &mut any_scalar, &mut all_unknown);
+    any_scalar && all_unknown
 }
 
 fn field_matches(val: &serde_json::Value, f: &codegen::SchemaField) -> bool {
     let v = val.get(&f.name);
-    if f.field_type == "array" {
-        match v {
+    match f.field_type.as_str() {
+        "array" => match v {
             // Empty arrays are valid (a statement may legitimately have zero rows).
             Some(serde_json::Value::Array(items)) => items.iter().all(|it| {
                 it.as_object()
-                    .map(|o| f.columns.iter().all(|(_, k)| o.contains_key(k)))
+                    .map(|o| {
+                        f.columns.is_empty()
+                            || (o.len() == f.columns.len()
+                                && f.columns.iter().all(|(_, key)| o.contains_key(key)))
+                    })
                     .unwrap_or(false)
             }),
             _ => false,
-        }
-    } else {
-        v.is_some()
+        },
+        "object" => match v {
+            Some(child @ serde_json::Value::Object(_)) => {
+                f.children.iter().all(|c| field_matches(child, c))
+            }
+            _ => false,
+        },
+        _ => v.is_some(),
     }
 }
 
@@ -1773,19 +2294,22 @@ fn shared_engine() -> &'static wasmtime::Engine {
     })
 }
 
-/// Lists the exported symbol names of a compiled wasm module.
+#[cfg(test)]
 fn wasm_exports(wasm_bytes: &[u8]) -> Result<Vec<String>> {
     let module = wasmtime::Module::new(shared_engine(), wasm_bytes)?;
     Ok(module.exports().map(|e| e.name().to_string()).collect())
 }
 
-fn run_wasm_module(wasm_bytes: &[u8], flat_graph: &str) -> Result<String> {
+fn run_wasm_module(module: &wasmtime::Module, flat_graph: &str) -> Result<String> {
     let engine = shared_engine();
-    let module = wasmtime::Module::new(engine, wasm_bytes)?;
-    let mut store = wasmtime::Store::new(engine, ());
+    let limits = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(100 * 1024 * 1024)
+        .build();
+    let mut store = wasmtime::Store::new(engine, limits);
+    store.limiter(|limits| limits);
     store.set_fuel(1_000_000_000u64)?;
     let linker = wasmtime::Linker::new(engine);
-    let instance = linker.instantiate(&mut store, &module)?;
+    let instance = linker.instantiate(&mut store, module)?;
 
     let memory = instance
         .get_memory(&mut store, "memory")
@@ -1838,7 +2362,7 @@ fn run_wasm_module(wasm_bytes: &[u8], flat_graph: &str) -> Result<String> {
 
 /// Synchronous wrapper for backward compatibility — spawns a tokio runtime.
 /// Uses a shared OnceLock runtime to avoid creating a new runtime per call.
-#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+#[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn compile_extraction_logic_sync(
     layout_id: &str,
     graph: &SpatialGraph,
@@ -1849,7 +2373,7 @@ pub fn compile_extraction_logic_sync(
 }
 
 /// Synchronous wrapper that also accepts a pre-serialized flat graph.
-#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+#[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn compile_extraction_logic_sync_with_flat_graph(
     layout_id: &str,
     graph: &SpatialGraph,
@@ -1865,7 +2389,7 @@ pub fn compile_extraction_logic_sync_with_flat_graph(
 
 /// Synchronous wrapper that honours a caller-supplied [`CompilationConfig`]
 /// (e.g. `[compilation]` from `optimus.toml` instead of the compiled defaults).
-#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+#[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn compile_extraction_logic_sync_with_config(
     layout_id: &str,
     graph: &SpatialGraph,
@@ -1878,9 +2402,42 @@ pub fn compile_extraction_logic_sync_with_config(
     )
 }
 
+/// Synchronous wrapper that deduplicates concurrent cold compiles under the
+/// per-layout / cross-process locks before invoking codegen or `cargo build`.
+#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+pub fn compile_extraction_logic_sync_if_missing_with_flat_graph(
+    layout_id: &str,
+    graph: &SpatialGraph,
+    flat_graph: Option<&str>,
+    schema: &str,
+    cache_dir: &Path,
+) -> Result<Vec<u8>> {
+    use std::sync::OnceLock;
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let rt =
+        RT.get_or_init(|| tokio::runtime::Runtime::new().expect("failed to create tokio runtime"));
+    let config = CompilationConfig::default();
+    let mut tracker = CostTracker::default();
+    rt.block_on(compile_extraction_logic_if_missing(
+        layout_id,
+        graph,
+        flat_graph,
+        schema,
+        cache_dir,
+        &config,
+        None,
+        &mut tracker,
+        None,
+        None,
+        None,
+    ))
+    .map(|res| res.wasm_bytes)
+    .map_err(|f| anyhow!(f.error))
+}
+
 /// Synchronous wrapper combining a pre-serialized flat graph and an explicit
 /// [`CompilationConfig`].
-#[tracing::instrument(level = "info", skip(graph, cache_dir), fields(layout_id = %layout_id))]
+#[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn compile_extraction_logic_sync_with_flat_graph_and_config(
     layout_id: &str,
     graph: &SpatialGraph,
@@ -1918,6 +2475,7 @@ mod tests {
             name: name.into(),
             field_type: "string".into(),
             columns: Vec::new(),
+            children: Vec::new(),
         }
     }
 
@@ -1926,6 +2484,7 @@ mod tests {
             name: name.into(),
             field_type: "array".into(),
             columns: vec![("Date".into(), "date".into())],
+            children: Vec::new(),
         }
     }
 
@@ -1984,6 +2543,10 @@ mod tests {
             &fields
         ));
         assert!(!schema_matches(&serde_json::json!({"a": "1"}), &fields));
+        assert!(!schema_matches(
+            &serde_json::json!({"a": "1", "b": "2", "unrequested": "3"}),
+            &fields,
+        ));
     }
 
     #[test]
@@ -2029,22 +2592,6 @@ mod tests {
         // rejected before `run_wasm_module` is asked for `extract`.
         let exports = wasm_exports(b"\0asm\x01\0\0\0").expect("valid empty module");
         assert!(!exports.iter().any(|e| e == "extract"), "{exports:?}");
-    }
-
-    #[test]
-    fn clear_stale_artifacts_removes_previous_compile() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout_id = "c".repeat(64);
-        let wasm = dir.path().join(format!("{}.wasm", layout_id));
-        let artifact_dir = dir.path().join(&layout_id);
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::write(&wasm, b"old wasm").unwrap();
-        std::fs::write(artifact_dir.join("manifest.json"), b"{}").unwrap();
-
-        clear_stale_artifacts(dir.path(), &layout_id);
-
-        assert!(!wasm.exists());
-        assert!(!artifact_dir.exists());
     }
 
     #[test]
@@ -2211,6 +2758,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_rust_after_extraction_fix_returns_to_compile_repair() {
+        struct RepairLlm {
+            replies: std::sync::Mutex<std::collections::VecDeque<(&'static str, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for RepairLlm {
+            async fn complete(&self, system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                let (expected_system, code) = self.replies.lock().unwrap().pop_front().unwrap();
+                assert_eq!(system, expected_system);
+                Ok((code, TokenUsage::default()))
+            }
+
+            fn model_name(&self) -> &str {
+                "scripted-repair"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let schema = r#"{"invoice_number":"string"}"#;
+        let (valid_code, _) = codegen::generate_guest_rust_code(schema, "", None, None, None, None)
+            .await
+            .unwrap();
+        let llm = RepairLlm {
+            replies: std::sync::Mutex::new(std::collections::VecDeque::from([
+                (
+                    templates::CODE_GENERATION_SYSTEM,
+                    valid_code.replace("invoice_number", "wrong_field"),
+                ),
+                (
+                    templates::EXTRACTION_FIX_SYSTEM,
+                    "pub fn extract() { let = ; }".into(),
+                ),
+                (
+                    templates::COMPILATION_FIX_SYSTEM,
+                    format!("```rust\n{valid_code}\n```"),
+                ),
+            ])),
+        };
+        let span = |text: &str, x0: f32| TextSpan {
+            text: text.into(),
+            x0,
+            x1: x0 + 90.0,
+            y0: 700.0,
+            y1: 715.0,
+            page: Some(1),
+            font_size: 10.0,
+            is_bold: false,
+            is_italic: false,
+        };
+        let graph = optimus_core::build_spatial_graph([
+            span("Invoice Number:", 50.0),
+            span("INV-2026-101", 180.0),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let result = compile_extraction_logic_detailed(
+            &"d".repeat(64),
+            &graph,
+            None,
+            schema,
+            cache.path(),
+            &CompilationConfig::default(),
+            Some(&llm),
+            &mut CostTracker::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("repair after a compilation failure should produce valid output");
+        assert_eq!(result.manifest.extraction_attempts, 3);
+        assert_eq!(result.manifest.llm_fix_count, 2);
+        assert!(llm.replies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn compile_detailed_preserves_source_stderr_and_attempts_on_invalid_code() {
         struct InvalidCodeLlm {
             code: String,
@@ -2234,6 +2860,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout_id = "a".repeat(64);
         let graph = optimus_core::build_spatial_graph(Vec::new());
+        let previous_wasm = dir.path().join(format!("{layout_id}.wasm"));
+        let previous_manifest = dir.path().join(&layout_id).join("manifest.json");
+        fs::create_dir_all(previous_manifest.parent().unwrap()).unwrap();
+        fs::write(&previous_wasm, b"published wasm").unwrap();
+        fs::write(&previous_manifest, b"published manifest").unwrap();
         let invalid_code = "// not valid rust and missing extract entry point";
         let llm = InvalidCodeLlm {
             code: invalid_code.to_string(),
@@ -2262,6 +2893,8 @@ mod tests {
         .await
         .expect_err("invalid Rust code must fail compilation");
 
+        assert_eq!(fs::read(previous_wasm).unwrap(), b"published wasm");
+        assert_eq!(fs::read(previous_manifest).unwrap(), b"published manifest");
         assert_eq!(err.last_source_code, invalid_code);
         assert!(
             err.last_stderr.contains("extract"),
@@ -2385,5 +3018,91 @@ mod tests {
         assert!(load_compile_attempts("../evil", dir.path()).is_empty());
         assert!(load_compile_attempts("too_short", dir.path()).is_empty());
         assert!(load_compile_attempts(&"A".repeat(64), dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn perturbation_oracle_rejects_hardcoded_extractor() {
+        struct HardcodedLlm;
+        #[async_trait::async_trait]
+        impl LlmProvider for HardcodedLlm {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                Ok((
+                    r#"
+use optimus_guest::*;
+#[no_mangle]
+pub extern "C" fn extract(_ptr: *const u8, _len: usize) -> *mut u8 {
+    let bytes = emit_json(&[("invoice_number", "INV-2026-001")]);
+    Box::into_raw(bytes.into_boxed_slice()) as *mut u8
+}
+"#
+                    .to_string(),
+                    TokenUsage::default(),
+                ))
+            }
+            fn model_name(&self) -> &str {
+                "hardcoded-mock"
+            }
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout_id = "f".repeat(64);
+        let spans = vec![
+            TextSpan {
+                text: "Invoice Number:".into(),
+                x0: 50.0,
+                y0: 700.0,
+                x1: 150.0,
+                y1: 712.0,
+                page: Some(1),
+                font_size: 12.0,
+                is_bold: false,
+                is_italic: false,
+            },
+            TextSpan {
+                text: "INV-2026-001".into(),
+                x0: 180.0,
+                y0: 700.0,
+                x1: 270.0,
+                y1: 712.0,
+                page: Some(1),
+                font_size: 12.0,
+                is_bold: false,
+                is_italic: false,
+            },
+        ];
+        let graph = optimus_core::build_spatial_graph(spans);
+        let config = CompilationConfig {
+            max_extraction_retries: 1,
+            retry_backoff_ms: 0,
+            ..Default::default()
+        };
+        let mut tracker = CostTracker::default();
+        let llm = HardcodedLlm;
+        let failure = compile_extraction_logic_detailed(
+            &layout_id,
+            &graph,
+            None,
+            r#"{"invoice_number":"string"}"#,
+            dir.path(),
+            &config,
+            Some(&llm),
+            &mut tracker,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("hardcoded literal extractor must be rejected by perturbation oracle");
+        assert!(
+            failure
+                .last_stderr
+                .contains("Perturbation validation failed"),
+            "unexpected failure detail: {}",
+            failure.last_stderr
+        );
+        assert!(!dir.path().join(format!("{layout_id}.wasm")).exists());
     }
 }

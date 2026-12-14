@@ -1,0 +1,25 @@
+{
+  "fields": ["account_number", "transactions"],
+  "values": {
+    "account_number": "ACC-1001",
+    "transactions": [
+      {"date": "01-Jan-2026", "narration": "Opening Deposit", "amount": "$1,000.00", "balance": "$1,000.00"},
+      {"date": "05-Jan-2026", "narration": "Cloud Hosting", "amount": "$250.00", "balance": "$750.00"},
+      {"date": "10-Feb-2026", "narration": "Client Retainer", "amount": "$500.00", "balance": "$1,250.00"},
+      {"date": "18-Feb-2026", "narration": "Domain Renewal", "amount": "$20.00", "balance": "$1,230.00"}
+    ]
+  },
+  "holdout_pdf": "statement_holdout.pdf",
+  "holdout_values": {
+    "account_number": "ACC-9999",
+    "transactions": [
+      {"date": "02-Mar-2026", "narration": "Payroll Credit", "amount": "$2,000.00", "balance": "$2,000.00"},
+      {"date": "09-Mar-2026", "narration": "Office Rent", "amount": "$800.00", "balance": "$1,200.00"},
+      {"date": "14-Apr-2026", "narration": "Hardware Upgrade", "amount": "$300.00", "balance": "$900.00"},
+      {"date": "22-Apr-2026", "narration": "Consulting Fee", "amount": "$400.00", "balance": "$1,300.00"}
+    ]
+  },
+  "kv": [
+    ["Account Number", "ACC-1001"]
+  ]
+}

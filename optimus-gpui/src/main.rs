@@ -1323,12 +1323,21 @@ impl OptimusApp {
         let layout_id = self.layout_id.clone();
         let cache_dir = self.cache_dir.clone();
         let flat_graph = self.flat_graph.clone();
+        let spans = self.spans.clone();
+        let schema = self.schema_text(cx);
         let host = Arc::clone(&self.wasm_host);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { extract(&layout_id, &cache_dir, &host, &flat_graph) },
-                )
+                .background_spawn(async move {
+                    extract(
+                        &layout_id,
+                        &cache_dir,
+                        &host,
+                        &flat_graph,
+                        Some(&schema),
+                        Some(&spans),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy = false;
@@ -1473,7 +1482,14 @@ fn self_test(path: &Path) -> Result<(), String> {
     );
 
     let host = WasmHost::new();
-    let record = extract(&ingested.layout_id, &cache_dir, &host, &ingested.flat_graph)?;
+    let record = extract(
+        &ingested.layout_id,
+        &cache_dir,
+        &host,
+        &ingested.flat_graph,
+        Some(&schema.schema),
+        Some(&ingested.spans),
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&record).unwrap_or_default()

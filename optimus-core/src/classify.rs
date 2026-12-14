@@ -13,7 +13,7 @@ use crate::text_quality::{
     OCR_REASON_VECTOR_TEXT,
 };
 use lopdf::{Document, Object, ObjectId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// PDF type classification.
@@ -484,6 +484,42 @@ struct PageAnalysis {
     has_decodable_text_fonts: bool,
 }
 
+/// 256-bit stack-allocated byte set replacing `HashSet<u8>` in content stream scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ByteBitset([u64; 4]);
+
+impl ByteBitset {
+    #[inline]
+    fn insert(&mut self, b: u8) {
+        self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+
+    #[inline]
+    fn alphanum_count(&self) -> u32 {
+        // '0'..='9' (48..=57) in word 0; 'A'..='Z' (65..=90) and 'a'..='z' (97..=122) in word 1.
+        const DIGIT_MASK: u64 = 0x03FFu64 << 48;
+        const ALPHA_MASK: u64 = (0x03FF_FFFFu64 << (65 - 64)) | (0x03FF_FFFFu64 << (97 - 64));
+        (self.0[0] & DIGIT_MASK).count_ones() + (self.0[1] & ALPHA_MASK).count_ones()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, b: &u8) -> bool {
+        (self.0[(*b >> 6) as usize] & (1u64 << (*b & 63))) != 0
+    }
+}
+
 /// Counts from a single content stream scan.
 #[derive(Debug, Default)]
 struct ContentCounts {
@@ -491,13 +527,55 @@ struct ContentCounts {
     image_count: u32,
     path_ops: u32,
     font_changes: u32,
-    unique_chars: HashSet<u8>,
+    unique_chars: ByteBitset,
 }
 
-const PATH_OPERATORS: &[&[u8]] = &[
-    b"m", b"l", b"c", b"v", b"y", b"h", b"re", b"f", b"F", b"S", b"s", b"B", b"B*", b"b", b"b*",
-    b"n",
-];
+#[inline]
+fn is_path_operator(t: &[u8]) -> bool {
+    match t.len() {
+        1 => matches!(
+            t[0],
+            b'm' | b'l'
+                | b'c'
+                | b'v'
+                | b'y'
+                | b'h'
+                | b'f'
+                | b'F'
+                | b'S'
+                | b's'
+                | b'B'
+                | b'b'
+                | b'n'
+        ),
+        2 => matches!(t, b"re" | b"B*" | b"b*"),
+        _ => false,
+    }
+}
+
+fn scan_literal(content: &[u8], mut pos: usize, chars: &mut ByteBitset) -> usize {
+    let mut depth = 1;
+    while pos < content.len() && depth > 0 {
+        match content[pos] {
+            b'\\' => pos += 1,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            byte => {
+                chars.insert(byte);
+            }
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_hex(content: &[u8], mut pos: usize, chars: &mut ByteBitset) -> usize {
+    while pos < content.len() && content[pos] != b'>' {
+        chars.insert(content[pos]);
+        pos += 1;
+    }
+    pos.saturating_add(1)
+}
 
 fn is_pdf_whitespace(b: u8) -> bool {
     matches!(b, b'\0' | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
@@ -527,24 +605,7 @@ fn scan_content(content: &[u8]) -> ContentCounts {
                 }
             }
             b'(' => {
-                // Literal string: collect unique chars, respect escapes/balance.
-                let mut depth = 1i32;
-                i += 1;
-                while i < len && depth > 0 {
-                    let c = content[i];
-                    if c == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if c == b'(' {
-                        depth += 1;
-                    } else if c == b')' {
-                        depth -= 1;
-                    } else {
-                        counts.unique_chars.insert(c);
-                    }
-                    i += 1;
-                }
+                i = scan_literal(content, i + 1, &mut counts.unique_chars);
             }
             b'<' => {
                 if i + 1 < len && content[i + 1] == b'<' {
@@ -562,23 +623,31 @@ fn scan_content(content: &[u8]) -> ContentCounts {
                         i += 1;
                     }
                 } else {
-                    // Hex string <...>.
-                    i += 1;
-                    while i < len && content[i] != b'>' {
-                        counts.unique_chars.insert(content[i]);
-                        i += 1;
-                    }
-                    i += 1; // skip '>'
+                    i = scan_hex(content, i + 1, &mut counts.unique_chars);
                 }
             }
             b'[' => {
                 i += 1;
                 let mut depth = 1i32;
                 while i < len && depth > 0 {
-                    if content[i] == b'[' {
-                        depth += 1;
-                    } else if content[i] == b']' {
-                        depth -= 1;
+                    match content[i] {
+                        b'(' => {
+                            i = scan_literal(content, i + 1, &mut counts.unique_chars);
+                            continue;
+                        }
+                        b'<' if content.get(i + 1) != Some(&b'<') => {
+                            i = scan_hex(content, i + 1, &mut counts.unique_chars);
+                            continue;
+                        }
+                        b'%' => {
+                            while i < len && !matches!(content[i], b'\n' | b'\r') {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
                     }
                     i += 1;
                 }
@@ -609,7 +678,7 @@ fn scan_content(content: &[u8]) -> ContentCounts {
                     b"Tj" | b"TJ" => counts.text_ops += 1,
                     b"Tf" => counts.font_changes += 1,
                     b"Do" => counts.image_count += 1,
-                    t if PATH_OPERATORS.contains(&t) => counts.path_ops += 1,
+                    t if is_path_operator(t) => counts.path_ops += 1,
                     _ => {}
                 }
             }
@@ -714,7 +783,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     let mut image_count = 0u32;
     let mut path_ops = 0u32;
     let mut font_changes = 0u32;
-    let mut all_unique_chars: HashSet<u8> = HashSet::new();
+    let mut all_unique_chars = ByteBitset::default();
 
     for content_id in content_streams {
         let Ok(Object::Stream(stream)) = doc.get_object(content_id) else {
@@ -728,7 +797,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
         image_count += counts.image_count;
         path_ops += counts.path_ops;
         font_changes += counts.font_changes;
-        all_unique_chars.extend(counts.unique_chars);
+        all_unique_chars.union_with(&counts.unique_chars);
         if counts.image_count > 0 {
             has_images = true;
         }
@@ -740,10 +809,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
         image_count = image_count.max(1);
     }
 
-    let unique_alphanum_chars = all_unique_chars
-        .iter()
-        .filter(|b| b.is_ascii_alphanumeric())
-        .count() as u32;
+    let unique_alphanum_chars = all_unique_chars.alphanum_count();
 
     let has_vector_text =
         path_ops >= 1000 && path_ops > text_ops.saturating_mul(200) && unique_alphanum_chars < 30;
@@ -805,7 +871,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
         has_images,
         has_template_image: template_image,
         image_count,
-        unique_text_chars: all_unique_chars.len() as u32,
+        unique_text_chars: all_unique_chars.len(),
         unique_alphanum_chars,
         path_op_count: path_ops,
         has_vector_text,
@@ -1107,5 +1173,14 @@ mod tests {
         ) {
             let _ = scan_content(&bytes);
         }
+    }
+
+    #[test]
+    fn tj_array_treats_brackets_inside_strings_as_text() {
+        let counts = scan_content(br"[(alpha] Tf \(nested\) Do) 20 <6162> (omega)] TJ");
+        assert_eq!(counts.text_ops, 1);
+        assert_eq!(counts.font_changes, 0);
+        assert_eq!(counts.image_count, 0);
+        assert!(counts.unique_chars.contains(&b'g'));
     }
 }

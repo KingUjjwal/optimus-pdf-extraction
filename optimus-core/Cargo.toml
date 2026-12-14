@@ -28,3 +28,7 @@ harness = false
 [[bench]]
 name = "ascii_grid"
 harness = false
+
+[[bench]]
+name = "pipeline_e2e"
+harness = false

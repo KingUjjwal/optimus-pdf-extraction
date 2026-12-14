@@ -11,7 +11,7 @@
 //! value). Rows of three or more spans are table/line-item rows ("Widget  2
 //! 5.00  10.00"), whose widest gap is not a label/value boundary.
 
-use crate::geometry::group_rows;
+use crate::geometry::{group_rows, merge_row_fragments};
 use optimus_core::TextSpan;
 
 /// A detected `Label: value` pair.
@@ -32,59 +32,141 @@ pub struct KvField {
 /// alpha-containing, and deduplicated; values are non-empty.
 pub fn detect_key_value_pairs(spans: &[TextSpan]) -> Vec<KvField> {
     let rows = group_rows(spans, 4.0);
+    // Merge tight horizontal kerning fragments within each row up-front so split
+    // labels ("Invoice" + "Number:") become cohesive label spans while wide
+    // column gaps remain intact.
+    let merged_rows: Vec<Vec<TextSpan>> = rows.iter().map(|r| merge_row_fragments(r)).collect();
     let mut fields: Vec<KvField> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for row in &rows {
-        // Single span with inline colon.
+    for (row_idx, row) in merged_rows.iter().enumerate() {
+        // Single span: either inline `Label: value` or standalone `Label:` above its value.
         if row.len() == 1 {
             if let Some(pair) = split_inline_colon(&row[0].text) {
+                push_unique(&mut fields, &mut seen, pair);
+                continue;
+            }
+            if let Some(pair) = detect_stacked_pair(&row[0], row_idx, &merged_rows) {
                 push_unique(&mut fields, &mut seen, pair);
             }
             continue;
         }
 
-        // Multi-span row: only a true two-span label/value row qualifies. A
-        // 3–5 column line-item/transaction row ("Widget 2 5.00 10.00") also has
-        // wide gaps, and the old code turned its widest gap into a bogus field.
-        if row.len() != 2 {
+        // Check if every segment on a multi-span row is an inline `Label: value`
+        // (e.g. two-column header row: `"Date: 2026-01-01    Status: Paid"`).
+        let all_inline: Option<Vec<KvField>> =
+            row.iter().map(|s| split_inline_colon(&s.text)).collect();
+        if let Some(pairs) = all_inline {
+            for pair in pairs {
+                push_unique(&mut fields, &mut seen, pair);
+            }
             continue;
         }
 
-        let mut sorted = row.clone();
+        // Split wide horizontal gaps cleanly.
+        let mut sorted: Vec<&TextSpan> = row.iter().collect();
         sorted.sort_by(|a, b| a.x0.total_cmp(&b.x0));
 
-        let mut best_gap: Option<(usize, f32)> = None;
-        for i in 0..sorted.len() - 1 {
-            let gap = sorted[i + 1].x0 - sorted[i].x1;
-            if best_gap.is_none_or(|(_, g)| gap > g) {
-                best_gap = Some((i, gap));
+        // Only a true two-span label/value row qualifies when values lack colons;
+        // 3–5 column line-item rows ("Widget 2 5.00 10.00") must not become KVs.
+        if sorted.len() == 2 {
+            let gap = sorted[1].x0 - sorted[0].x1;
+            if gap >= 10.0 {
+                let label = sorted[0].text.trim_end_matches(':').trim().to_string();
+                let value = sorted[1].text.trim().to_string();
+                if is_valid_label(&label) && !value.is_empty() && !is_toc_entry(&label, &value) {
+                    push_unique(&mut fields, &mut seen, KvField { label, value });
+                }
+                continue;
             }
         }
-        let Some((split_idx, gap)) = best_gap else {
-            continue;
-        };
-        if gap < 10.0 {
-            continue;
-        }
 
-        let label = join_spans(&sorted[..=split_idx]);
-        let label = label.trim_end_matches(':').trim().to_string();
-        let value = join_spans(&sorted[split_idx + 1..]);
-        // Same guards as the inline path: an ordinary table row must not become
-        // a field just because it has a wide gap.
-        if !is_valid_label(&label) || value.trim().is_empty() {
-            continue;
+        // Multi-column form row with paired gaps (e.g. `Date: | 2026-01-01 | Status: | Paid`
+        // where each colon-ending label immediately precedes its value).
+        if sorted.len() >= 4 && sorted.len().is_multiple_of(2) {
+            let mut pairs = Vec::new();
+            let mut valid = true;
+            for chunk in sorted.as_chunks::<2>().0 {
+                let l_raw = chunk[0].text.trim();
+                let v_raw = chunk[1].text.trim();
+                let gap = chunk[1].x0 - chunk[0].x1;
+                if l_raw.ends_with(':') && gap >= 6.0 && !v_raw.is_empty() && !v_raw.ends_with(':')
+                {
+                    let label = l_raw.trim_end_matches(':').trim().to_string();
+                    if is_valid_label(&label) {
+                        pairs.push(KvField {
+                            label,
+                            value: v_raw.to_string(),
+                        });
+                        continue;
+                    }
+                }
+                valid = false;
+                break;
+            }
+            if valid {
+                for pair in pairs {
+                    push_unique(&mut fields, &mut seen, pair);
+                }
+            }
         }
-        // TOC guard: a wide-gap row whose right side is a bare page number
-        // ("Introduction ..... 5") is a table-of-contents entry, not a field.
-        if is_toc_entry(&label, &value) {
-            continue;
-        }
-        push_unique(&mut fields, &mut seen, KvField { label, value });
     }
 
     fields
+}
+
+/// Detect form-style stacked `Label:` with its value directly below (`Bill To:` / `Acme Corp`).
+/// `merged_rows` is sorted ascending in y (bottom-to-top in PDF coordinates), so
+/// the visual row immediately below `row_idx` is `row_idx - 1`.
+fn detect_stacked_pair(
+    label_span: &TextSpan,
+    row_idx: usize,
+    merged_rows: &[Vec<TextSpan>],
+) -> Option<KvField> {
+    if row_idx == 0 {
+        return None;
+    }
+    let raw = label_span.text.trim();
+    if !raw.ends_with(':') {
+        return None;
+    }
+    let label = raw.trim_end_matches(':').trim();
+    if !is_valid_label(label) {
+        return None;
+    }
+    let next_row = &merged_rows[row_idx - 1];
+    if next_row.len() != 1 {
+        return None;
+    }
+    let val_span = &next_row[0];
+    if label_span.page.is_some() && val_span.page.is_some() && label_span.page != val_span.page {
+        return None;
+    }
+    let dy = label_span.y0 - val_span.y0;
+    if !(2.0..=28.0).contains(&dy) {
+        return None;
+    }
+    // Same column alignment check.
+    let x_close = (val_span.x0 - label_span.x0).abs() <= 24.0
+        || (val_span.x0 <= label_span.x1 && val_span.x1 >= label_span.x0);
+    if !x_close {
+        return None;
+    }
+    let val = val_span.text.trim();
+    // Skip prose paragraphs under section headings ("Summary:\nThis quarter...").
+    if val.is_empty()
+        || val.len() > 48
+        || val.split_whitespace().count() > 6
+        || val.ends_with(':')
+        || val.ends_with('.')
+        || val.contains(':')
+    {
+        return None;
+    }
+    Some(KvField {
+        label: label.to_string(),
+        value: val.to_string(),
+    })
 }
 
 /// True when a wide-gap pair is a table-of-contents entry rather than a real
@@ -105,7 +187,13 @@ pub fn is_toc_entry(label: &str, value: &str) -> bool {
 /// the inline-colon and wide-gap layouts so both apply identical guards.
 fn is_valid_label(label: &str) -> bool {
     let l = label.trim();
-    !l.is_empty() && l.len() <= 40 && l.chars().any(|c| c.is_alphabetic())
+    !l.is_empty()
+        && l.len() <= 40
+        && l.chars().any(|c| c.is_alphabetic())
+        && !l
+            .split_whitespace()
+            .next()
+            .is_some_and(crate::geometry::looks_like_date)
 }
 
 /// Split a single `Label: value` span at the first colon.
@@ -120,16 +208,6 @@ fn split_inline_colon(text: &str) -> Option<KvField> {
         label: label.to_string(),
         value: value.to_string(),
     })
-}
-
-/// Join span texts with single spaces, trimming whitespace.
-fn join_spans(group: &[&TextSpan]) -> String {
-    group
-        .iter()
-        .map(|s| s.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn push_unique(
@@ -283,5 +361,25 @@ mod tests {
 
         let spans = vec![span("12345", 0.0, 0.0), span("value", 200.0, 0.0)];
         assert!(detect_key_value_pairs(&spans).is_empty());
+    }
+
+    #[test]
+    fn detects_two_column_inline_and_stacked_pairs() {
+        let spans = vec![
+            span("Date: 2026-01-01", 20.0, 200.0),
+            span("Status: Paid", 280.0, 200.0),
+            span("Bill To:", 20.0, 150.0),
+            span("Acme Corp", 20.0, 130.0),
+        ];
+        let pairs = detect_key_value_pairs(&spans);
+        assert!(pairs
+            .iter()
+            .any(|p| p.label == "Date" && p.value == "2026-01-01"));
+        assert!(pairs
+            .iter()
+            .any(|p| p.label == "Status" && p.value == "Paid"));
+        assert!(pairs
+            .iter()
+            .any(|p| p.label == "Bill To" && p.value == "Acme Corp"));
     }
 }

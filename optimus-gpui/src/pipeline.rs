@@ -5,6 +5,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
+
 use optimus_agent::compiler::compile_extraction_logic_detailed;
 use optimus_agent::{
     create_provider, discover_schema_from_spans, discover_schema_llm_with_config,
@@ -13,7 +15,7 @@ use optimus_agent::{
     LlmCallHistory, LlmCallRecord, LlmConnectionTest, OptimusConfig, SchemaDiscoveryOptions,
 };
 use optimus_core::{
-    build_spatial_graph, detect_pdf_type, extract_spans_with_quality, generate_ascii_grid,
+    build_spatial_graph, extract_spans_with_quality_and_classification, generate_ascii_grid,
     generate_ascii_grid_with_config, GridConfig, GridFormat, PdfTypeResult, TextQualityReport,
     TextSpan,
 };
@@ -151,34 +153,19 @@ pub fn ingest(
     cache_dir: &Path,
     config: &OptimusConfig,
 ) -> Result<IngestOutcome, String> {
-    let (mut spans, quality) =
-        extract_spans_with_quality(&path).map_err(|e| format!("extract spans: {e}"))?;
-    let classification = detect_pdf_type(&path).unwrap_or_default();
-    if spans.len() > config.core.max_spans {
-        spans.truncate(config.core.max_spans);
-    }
+    let (spans, quality, classification) = extract_spans_with_quality_and_classification(&path)
+        .map_err(|e| format!("extract spans: {e}"))?;
+    check_span_limit(&spans, config.core.max_spans)?;
 
     let graph = build_spatial_graph(&spans);
     let flat_graph = serialize_flat_graph(&graph);
-    let core_spans: Vec<TextSpan> = graph.nodes.iter().map(|n| n.span.clone()).collect();
-    let layout_id = calculate_layout_id(&core_spans);
-    let grid = generate_ascii_grid_with_config(
-        &core_spans,
-        GridConfig {
-            x_bucket: config.core.grid_x_bucket,
-            y_bucket: config.core.grid_y_bucket,
-            include_font_size: config.core.include_font_size,
-        },
-        GridFormat::Ascii,
-    );
-    let is_cached = is_layout_cached(&layout_id, cache_dir)
-        && optimus_agent::manifest_cache_current(&layout_id, cache_dir);
-
-    let cached_details = if is_cached {
-        load_cached_layout_details(&layout_id, cache_dir)
-    } else {
-        None
-    };
+    let layout_id = calculate_layout_id(&spans);
+    let grid = document_grid(&spans, config);
+    let cached_details = is_layout_cached(&layout_id, cache_dir)
+        .then(|| load_cached_layout_details(&layout_id, cache_dir))
+        .flatten()
+        .filter(|details| details.manifest.cache_version == optimus_agent::CACHE_VERSION);
+    let is_cached = cached_details.is_some();
 
     let preview_schema = if let Some(ref details) = cached_details {
         pretty_json(&details.manifest.schema).unwrap_or_else(|_| details.manifest.schema.clone())
@@ -199,6 +186,18 @@ pub fn ingest(
         cached_details,
         preview_schema,
     })
+}
+
+fn document_grid(spans: &[TextSpan], config: &OptimusConfig) -> String {
+    generate_ascii_grid_with_config(
+        spans,
+        GridConfig {
+            x_bucket: config.core.grid_x_bucket,
+            y_bucket: config.core.grid_y_bucket,
+            include_font_size: config.core.include_font_size,
+        },
+        GridFormat::Ascii,
+    )
 }
 
 /// Interactive schema inference: surfaces LLM errors directly when an LLM
@@ -435,34 +434,35 @@ pub fn extract(
     cache_dir: &Path,
     host: &WasmHost,
     flat_graph: &str,
+    expected_schema: Option<&str>,
+    spans: Option<&[TextSpan]>,
 ) -> Result<serde_json::Value, String> {
     if !is_valid_layout_id(layout_id) {
         return Err(format!("invalid layout id: {layout_id:?}"));
     }
-    let manifest_path = cache_dir.join(layout_id).join("manifest.json");
-    let manifest_raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
-    let manifest: LayoutManifest =
-        serde_json::from_str(&manifest_raw).map_err(|e| format!("parse manifest: {e}"))?;
-    if manifest.cache_version != optimus_agent::CACHE_VERSION {
-        return Err(format!(
-            "cached layout is stale (v{} != v{}) — recompile",
-            manifest.cache_version,
-            optimus_agent::CACHE_VERSION
-        ));
-    }
-    let wasm_path = cache_dir.join(format!("{}.wasm", layout_id));
+    let wasm_path = cache_dir.join(format!("{layout_id}.wasm"));
     let wasm =
         std::fs::read(&wasm_path).map_err(|e| format!("read {}: {e}", wasm_path.display()))?;
-    // A torn publish (another process compiled this layout while we read) can
-    // leave a manifest describing different bytes than the `.wasm` on disk.
-    // Check the SAME manifest string parsed above (no second read), so the
-    // `flat_graph` we execute and the hash we trust come from one snapshot.
-    // Never execute a pair we cannot trust; the caller recompiles on Err.
-    if !optimus_agent::manifest_json_wasm_matches(&manifest_raw, &wasm) {
-        return Err(format!(
-            "cached module for {layout_id} does not match its manifest — recompile"
-        ));
+    let manifest = optimus_agent::read_bound_manifest(layout_id, cache_dir, &wasm)
+        .map_err(|e| e.to_string())?;
+    if expected_schema.is_some_and(|schema| !optimus_agent::schemas_match(schema, &manifest.schema))
+    {
+        return Err(
+            "The cached extractor uses a different schema. Compile the current schema first."
+                .into(),
+        );
+    }
+    // Tier-1 declarative fast path: only used when the plan was verified for
+    // exact parity against this manifest's WASM bytes at compile time.
+    if let Some(spans) = spans.filter(|spans| !spans.is_empty()) {
+        if let Some(plan) =
+            optimus_agent::load_verified_plan(layout_id, cache_dir, &manifest.schema, &wasm)
+        {
+            let graph = build_spatial_graph(spans);
+            let obj: serde_json::Map<String, serde_json::Value> =
+                plan.evaluate_spatial(&graph).into_iter().collect();
+            return Ok(serde_json::Value::Object(obj));
+        }
     }
     // `layout_id` is content-invariant: documents sharing a template share an id
     // but not their span values. Always drive the module with the current
@@ -492,6 +492,55 @@ pub fn extract(
     Ok(serde_json::Value::Object(obj))
 }
 
+struct PendingBatchFile {
+    file: String,
+    layout_id: String,
+    spans: Vec<TextSpan>,
+    flat_graph: String,
+}
+
+fn batch_entry(
+    file: String,
+    layout_id: String,
+    result: Result<serde_json::Value, String>,
+) -> BatchEntry {
+    let (record, error) = match result {
+        Ok(record) => (Some(record), None),
+        Err(error) => (None, Some(error)),
+    };
+    BatchEntry {
+        file,
+        layout_id,
+        success: record.is_some(),
+        cached: false,
+        fields: record
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .map_or(0, |fields| {
+                fields.keys().filter(|key| *key != "_confidence").count()
+            }),
+        error,
+        record,
+        source_code: String::new(),
+        compile_report: None,
+    }
+}
+
+fn cached_batch_entry(
+    file: String,
+    layout_id: String,
+    record: serde_json::Value,
+    cache_dir: &Path,
+) -> BatchEntry {
+    let mut entry = batch_entry(file, layout_id, Ok(record));
+    entry.cached = true;
+    if let Some(details) = load_cached_layout_details(&entry.layout_id, cache_dir) {
+        entry.compile_report = Some(details.to_compile_report());
+        entry.source_code = details.source_code;
+    }
+    entry
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_batch(
     paths: Vec<PathBuf>,
@@ -502,120 +551,116 @@ pub fn run_batch(
     history: Option<&LlmCallHistory>,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<LlmCallRecord>>,
 ) -> Vec<BatchEntry> {
-    paths
-        .into_iter()
-        .map(|path| {
-            let file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("?")
-                .to_string();
-            let ingested = match ingest(path, cache_dir, config) {
-                Ok(ingested) => ingested,
-                Err(error) => {
-                    return BatchEntry {
+    let mut results = Vec::with_capacity(paths.len());
+    // Bound how many prepared documents can wait for cold onboarding.
+    for chunk in paths.chunks(rayon::current_num_threads().clamp(1, 32)) {
+        let prepared: Vec<_> = chunk
+            .par_iter()
+            .map(|path| {
+                let file = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let spans = match batch_spans(path, config.core.max_spans) {
+                    Ok(spans) => spans,
+                    Err(error) => return Ok(batch_entry(file, String::new(), Err(error))),
+                };
+                let layout_id = calculate_layout_id(&spans);
+                let flat_graph = serialize_flat_graph(&build_spatial_graph(&spans));
+                match extract(&layout_id, cache_dir, host, &flat_graph, None, Some(&spans)) {
+                    Ok(record) => Ok(cached_batch_entry(file, layout_id, record, cache_dir)),
+                    Err(_) => Err(PendingBatchFile {
                         file,
-                        layout_id: String::new(),
-                        success: false,
-                        cached: false,
-                        fields: 0,
-                        error: Some(error),
-                        record: None,
-                        source_code: String::new(),
-                        compile_report: None,
-                    };
+                        layout_id,
+                        spans,
+                        flat_graph,
+                    }),
                 }
-            };
+            })
+            .collect();
 
-            let mut error = None;
-            let mut cached = false;
-            let mut source_code = String::new();
-            let mut compile_report: Option<CompileReport> = None;
-            let mut record = if ingested.is_cached {
-                match extract(&ingested.layout_id, cache_dir, host, &ingested.flat_graph) {
-                    Ok(record) => {
-                        cached = true;
-                        if let Some(ref details) = ingested.cached_details {
-                            source_code = details.source_code.clone();
-                            compile_report = Some(details.to_compile_report());
-                        }
-                        Some(record)
-                    }
-                    Err(e) => {
-                        error = Some(format!("cached extraction failed: {e}"));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            if record.is_none() {
-                match infer_schema_for_batch(
-                    &ingested.spans,
-                    &ingested.grid,
-                    custom_prompt,
-                    config,
-                    history,
-                    event_tx,
-                ) {
-                    Ok(schema) => {
-                        let compiled = compile(
-                            &ingested.spans,
-                            &ingested.flat_graph,
-                            &ingested.layout_id,
-                            &schema.schema,
-                            cache_dir,
-                            config,
-                            history,
-                            event_tx,
-                            None,
-                        );
-                        source_code = compiled.source_code;
-                        if compiled.report.succeeded {
-                            match extract(
-                                &ingested.layout_id,
-                                cache_dir,
-                                host,
-                                &ingested.flat_graph,
-                            ) {
-                                Ok(value) => {
-                                    record = Some(value);
-                                    error = None;
-                                }
-                                Err(e) => error = Some(e),
-                            }
-                        } else {
-                            error = compiled.report.error.clone();
-                        }
-                        compile_report = Some(compiled.report);
-                    }
-                    Err(e) => error = Some(e),
-                }
-            }
-
-            let fields = record
-                .as_ref()
-                .and_then(|value| value.as_object())
-                .map(|map| {
-                    map.keys()
-                        .filter(|key| key.as_str() != "_confidence")
-                        .count()
-                })
-                .unwrap_or(0);
-            BatchEntry {
+        // Keep onboarding in input order so the same sample wins for a layout.
+        // The cache recheck lets later files reuse an extractor built in this chunk.
+        for item in prepared {
+            let PendingBatchFile {
                 file,
-                layout_id: ingested.layout_id,
-                success: record.is_some(),
-                cached,
-                fields,
-                error: record.is_none().then_some(error).flatten(),
-                record,
-                source_code,
-                compile_report,
+                layout_id,
+                spans,
+                flat_graph,
+            } = match item {
+                Ok(entry) => {
+                    results.push(entry);
+                    continue;
+                }
+                Err(pending) => pending,
+            };
+            if let Ok(record) =
+                extract(&layout_id, cache_dir, host, &flat_graph, None, Some(&spans))
+            {
+                results.push(cached_batch_entry(file, layout_id, record, cache_dir));
+                continue;
             }
-        })
-        .collect()
+            let grid = document_grid(&spans, config);
+            let schema = match infer_schema_for_batch(
+                &spans,
+                &grid,
+                custom_prompt,
+                config,
+                history,
+                event_tx,
+            ) {
+                Ok(schema) => schema,
+                Err(error) => {
+                    results.push(batch_entry(file, layout_id, Err(error)));
+                    continue;
+                }
+            };
+            let compiled = compile(
+                &spans,
+                &flat_graph,
+                &layout_id,
+                &schema.schema,
+                cache_dir,
+                config,
+                history,
+                event_tx,
+                None,
+            );
+            let result = match &compiled.report.error {
+                Some(error) => Err(error.clone()),
+                None => extract(
+                    &layout_id,
+                    cache_dir,
+                    host,
+                    &flat_graph,
+                    Some(&schema.schema),
+                    Some(&spans),
+                ),
+            };
+            let mut entry = batch_entry(file, layout_id, result);
+            entry.source_code = compiled.source_code;
+            entry.compile_report = Some(compiled.report);
+            results.push(entry);
+        }
+    }
+    results
+}
+
+fn batch_spans(path: &Path, max_spans: usize) -> Result<Vec<TextSpan>, String> {
+    let spans = optimus_core::extract_spans(path).map_err(|e| format!("extract spans: {e}"))?;
+    check_span_limit(&spans, max_spans)?;
+    Ok(spans)
+}
+
+fn check_span_limit(spans: &[TextSpan], max_spans: usize) -> Result<(), String> {
+    if spans.len() > max_spans {
+        return Err(format!(
+            "Document has {} text spans and exceeds the configured limit of {max_spans}. Increase core.max_spans to extract the full document.",
+            spans.len()
+        ));
+    }
+    Ok(())
 }
 
 pub fn provider_summary(config: &OptimusConfig) -> String {
@@ -974,7 +1019,7 @@ mod tests {
         std::fs::write(dir.path().join(format!("{id}.wasm")), WASM_HEADER)
             .expect("write cached module");
 
-        let err = extract(&id, dir.path(), &WasmHost::new(), "g")
+        let err = extract(&id, dir.path(), &WasmHost::new(), "g", None, None)
             .expect_err("a mismatched manifest must be rejected");
         assert!(
             err.contains("does not match its manifest"),

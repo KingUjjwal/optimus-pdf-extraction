@@ -1,5 +1,6 @@
 {
   "fields": ["first_name", "last_name", "department", "signature"],
+  "values": {"first_name": "John", "last_name": "Doe", "department": "Engineering"},
   "kv": [
     ["First Name", "John"],
     ["Last Name", "Doe"],

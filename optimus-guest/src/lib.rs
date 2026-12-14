@@ -41,6 +41,82 @@ pub fn parse_flat_graph(input: &str) -> Vec<FlatGraphLine> {
     lines
 }
 
+/// Parses either the v8 binary flat-graph ABI (`OPTG` magic + LE records) or
+/// falls back to the UTF-8 text flat-graph format.
+pub fn parse_flat_graph_bytes(input: &[u8]) -> Vec<FlatGraphLine> {
+    if input.len() >= 12 && &input[..4] == b"OPTG" {
+        let version = u32::from_le_bytes([input[4], input[5], input[6], input[7]]);
+        if version == 1 {
+            let count = u32::from_le_bytes([input[8], input[9], input[10], input[11]]) as usize;
+            // Each binary node takes at least 36 bytes (5*4 len + 4*4 f32), bounding preallocation.
+            let max_possible = (input.len() - 12) / 36;
+            let mut lines = Vec::with_capacity(count.min(max_possible));
+            let mut pos = 12usize;
+
+            fn read_str(buf: &[u8], pos: &mut usize) -> Option<String> {
+                let len_bytes: [u8; 4] = buf.get(*pos..*pos + 4)?.try_into().ok()?;
+                *pos += 4;
+                let len = u32::from_le_bytes(len_bytes);
+                if len == u32::MAX {
+                    return Some(String::from("None"));
+                }
+                let n = len as usize;
+                let bytes = buf.get(*pos..*pos + n)?;
+                *pos += n;
+                Some(core::str::from_utf8(bytes).ok()?.to_string())
+            }
+
+            fn read_f32(buf: &[u8], pos: &mut usize) -> Option<f32> {
+                let b: [u8; 4] = buf.get(*pos..*pos + 4)?.try_into().ok()?;
+                *pos += 4;
+                Some(f32::from_le_bytes(b))
+            }
+
+            for _ in 0..count {
+                let Some(text) = read_str(input, &mut pos) else {
+                    break;
+                };
+                let Some(top) = read_str(input, &mut pos) else {
+                    break;
+                };
+                let Some(bottom) = read_str(input, &mut pos) else {
+                    break;
+                };
+                let Some(left) = read_str(input, &mut pos) else {
+                    break;
+                };
+                let Some(right) = read_str(input, &mut pos) else {
+                    break;
+                };
+                let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                    read_f32(input, &mut pos),
+                    read_f32(input, &mut pos),
+                    read_f32(input, &mut pos),
+                    read_f32(input, &mut pos),
+                ) else {
+                    break;
+                };
+                lines.push(FlatGraphLine {
+                    text,
+                    top,
+                    bottom,
+                    left,
+                    right,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                });
+            }
+            return lines;
+        }
+    }
+    match core::str::from_utf8(input) {
+        Ok(s) => parse_flat_graph(s),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// True when a candidate value is itself a label (trailing colon, e.g.
 /// `"Total:"`). Such neighbours mean "value missing, next label follows" —
 /// returning them as the value silently produced label-as-value garbage
@@ -93,8 +169,7 @@ pub fn find_top_of(graph: &[FlatGraphLine], anchor: &str) -> Option<String> {
     })
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn write_escaped_json(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -103,53 +178,142 @@ fn escape_json(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if c.is_control() => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                use core::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
     }
+}
+
+fn finish_length_prefixed(mut out: Vec<u8>) -> Vec<u8> {
+    let payload_len = (out.len().saturating_sub(4)) as u32;
+    out[0..4].copy_from_slice(&payload_len.to_le_bytes());
     out
 }
 
-/// Builds a JSON string from key-value pairs.
-pub fn build_json(fields: &[(&str, &str)]) -> String {
-    let mut s = String::from("{");
+/// Builds a JSON string from key-value pairs into an existing buffer.
+fn append_json_fields(s: &mut String, fields: &[(&str, &str)]) {
+    s.push('{');
     for (i, (key, val)) in fields.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
         s.push('"');
-        s.push_str(&escape_json(key));
+        write_escaped_json(s, key);
         s.push_str("\":\"");
-        s.push_str(&escape_json(val));
+        write_escaped_json(s, val);
         s.push('"');
     }
     s.push('}');
+}
+
+/// Builds a JSON string from key-value pairs.
+pub fn build_json(fields: &[(&str, &str)]) -> String {
+    let mut s = String::with_capacity(fields.len() * 24 + 2);
+    append_json_fields(&mut s, fields);
     s
 }
 
-/// Serializes extraction result with 4-byte little-endian length prefix.
+/// Serializes extraction result with 4-byte little-endian length prefix into one buffer.
 pub fn emit_json(fields: &[(&str, &str)]) -> Vec<u8> {
-    let json_str = build_json(fields);
-    let bytes = json_str.as_bytes();
-    let len = bytes.len() as u32;
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(bytes);
-    out
+    let mut s = String::with_capacity(fields.len() * 24 + 6);
+    s.push_str("\0\0\0\0");
+    append_json_fields(&mut s, fields);
+    finish_length_prefixed(s.into_bytes())
 }
 
-/// A typed JSON field value: a scalar string, or an array of homogeneous row objects.
+/// A typed JSON field value supporting scalars, nested objects, homogeneous row
+/// arrays (`Array`), heterogeneous/nested lists (`List`), numbers, booleans, and null.
 pub enum JsonValue {
     Str(String),
     /// Vec<rows>, each row is Vec<(output_key, value)>.
     Array(Vec<Vec<(String, String)>>),
+    /// Nested JSON object with arbitrary child fields.
+    Object(Vec<(String, JsonValue)>),
+    /// Arbitrary nested list of JSON values.
+    List(Vec<JsonValue>),
+    /// Finite JSON number; non-finite values serialize as `null`.
+    Num(f64),
+    Bool(bool),
+    Null,
 }
 
-/// Builds a JSON object string with mixed scalar/array fields, e.g.
-/// `{"client_name":"Alice","transactions":[{"date":"01-Jan-2026",...},...]}`.
+fn write_json_value(out: &mut String, val: &JsonValue) {
+    match val {
+        JsonValue::Str(v) => {
+            out.push('"');
+            write_escaped_json(out, v);
+            out.push('"');
+        }
+        JsonValue::Array(rows) => {
+            out.push('[');
+            for (i, row) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('{');
+                for (j, (rk, rv)) in row.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push('"');
+                    write_escaped_json(out, rk);
+                    out.push_str("\":\"");
+                    write_escaped_json(out, rv);
+                    out.push('"');
+                }
+                out.push('}');
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                write_escaped_json(out, k);
+                out.push_str("\":");
+                write_json_value(out, v);
+            }
+            out.push('}');
+        }
+        JsonValue::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json_value(out, item);
+            }
+            out.push(']');
+        }
+        JsonValue::Num(n) => {
+            if n.is_finite() {
+                use core::fmt::Write as _;
+                let _ = write!(out, "{n}");
+            } else {
+                out.push_str("null");
+            }
+        }
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Null => out.push_str("null"),
+    }
+}
+
+/// Builds a JSON object string with mixed scalar, object, and array fields.
 pub fn build_json_typed(fields: &[(&str, JsonValue)]) -> String {
-    let mut s = String::from("{");
+    let mut s = String::with_capacity(fields.len() * 32 + 2);
+    append_json_typed(&mut s, fields, false);
+    s
+}
+
+fn append_json_typed(s: &mut String, fields: &[(&str, JsonValue)], skip_open_brace: bool) {
+    if !skip_open_brace {
+        s.push('{');
+    }
     let mut first = true;
     for (key, val) in fields {
         if !first {
@@ -157,50 +321,19 @@ pub fn build_json_typed(fields: &[(&str, JsonValue)]) -> String {
         }
         first = false;
         s.push('"');
-        s.push_str(&escape_json(key));
+        write_escaped_json(s, key);
         s.push_str("\":");
-        match val {
-            JsonValue::Str(v) => {
-                s.push('"');
-                s.push_str(&escape_json(v));
-                s.push('"');
-            }
-            JsonValue::Array(rows) => {
-                s.push('[');
-                for (i, row) in rows.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push('{');
-                    for (j, (rk, rv)) in row.iter().enumerate() {
-                        if j > 0 {
-                            s.push_str(", ");
-                        }
-                        s.push('"');
-                        s.push_str(&escape_json(rk));
-                        s.push_str("\":\"");
-                        s.push_str(&escape_json(rv));
-                        s.push('"');
-                    }
-                    s.push('}');
-                }
-                s.push(']');
-            }
-        }
+        write_json_value(s, val);
     }
     s.push('}');
-    s
 }
 
-/// Serializes a typed extraction result with 4-byte little-endian length prefix.
+/// Serializes a typed extraction result with 4-byte little-endian length prefix into one buffer.
 pub fn emit_json_typed(fields: &[(&str, JsonValue)]) -> Vec<u8> {
-    let json_str = build_json_typed(fields);
-    let bytes = json_str.as_bytes();
-    let len = bytes.len() as u32;
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(bytes);
-    out
+    let mut s = String::with_capacity(fields.len() * 32 + 6);
+    s.push_str("\0\0\0\0");
+    append_json_typed(&mut s, fields, false);
+    finish_length_prefixed(s.into_bytes())
 }
 
 /// Like `emit_json_typed`, but carries a per-field confidence level
@@ -211,7 +344,8 @@ pub fn emit_json_typed_with_confidence(
     fields: &[(&str, JsonValue)],
     confidence: &[(&str, &str)],
 ) -> Vec<u8> {
-    let mut json = String::from("{\"_confidence\":{");
+    let mut json = String::with_capacity(fields.len() * 32 + confidence.len() * 24 + 24);
+    json.push_str("\0\0\0\0{\"_confidence\":{");
     let mut first = true;
     for (key, level) in confidence {
         if !first {
@@ -219,28 +353,19 @@ pub fn emit_json_typed_with_confidence(
         }
         first = false;
         json.push('"');
-        json.push_str(&escape_json(key));
+        write_escaped_json(&mut json, key);
         json.push_str("\":\"");
-        json.push_str(&escape_json(level));
+        write_escaped_json(&mut json, level);
         json.push('"');
     }
-    // Close the `_confidence` object. The outer object stays open only when
-    // there are fields to append; appending `build_json_typed(&[])` ("{}")
-    // minus its leading brace used to produce `{"_confidence":{}, }`.
     json.push('}');
     if !fields.is_empty() {
-        let body = build_json_typed(fields);
         json.push_str(", ");
-        json.push_str(body.trim_start_matches('{'));
+        append_json_typed(&mut json, fields, true);
     } else {
         json.push('}');
     }
-    let bytes = json.as_bytes();
-    let len = bytes.len() as u32;
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(bytes);
-    out
+    finish_length_prefixed(json.into_bytes())
 }
 
 /// First exact-text match for a column header. Unlike `find_*`, resolution is
@@ -400,6 +525,18 @@ pub fn table_rows_below(
             break;
         }
         let obj = row_to_object(&row, &cols, &headers);
+        // Skip repeated page-continuation header rows (`Date | Description | Amount`)
+        // whose cells duplicate the table's own header labels.
+        let header_matches = obj
+            .iter()
+            .zip(cols.iter())
+            .filter(|((_, val), (header_label, _))| {
+                val.trim().eq_ignore_ascii_case(header_label.trim())
+            })
+            .count();
+        if header_matches >= 2 && header_matches == obj.len() {
+            continue;
+        }
         if obj
             .iter()
             .any(|(_, v)| v != "Unknown" && !v.trim().is_empty())
@@ -992,5 +1129,70 @@ mod tests {
             dates,
             vec!["26-Jun-2025", "24-Jul-2025", "01-Jan-2026", "02-Feb-2026"]
         );
+    }
+
+    #[test]
+    fn test_emit_json_typed_nested_object_list_and_primitives() {
+        let fields = [
+            ("invoice_number", JsonValue::Str("INV-1".into())),
+            ("paid", JsonValue::Bool(true)),
+            ("amount", JsonValue::Num(42.5)),
+            ("notes", JsonValue::Null),
+            (
+                "vendor",
+                JsonValue::Object(vec![
+                    ("name".into(), JsonValue::Str("Acme".into())),
+                    (
+                        "tags".into(),
+                        JsonValue::List(vec![JsonValue::Str("vip".into()), JsonValue::Num(2.0)]),
+                    ),
+                ]),
+            ),
+        ];
+        let payload = emit_json_typed(&fields);
+        let parsed = decode_emitted(&payload);
+        assert_eq!(parsed["invoice_number"], "INV-1");
+        assert_eq!(parsed["paid"], true);
+        assert_eq!(parsed["amount"], 42.5);
+        assert!(parsed["notes"].is_null());
+        assert_eq!(parsed["vendor"]["name"], "Acme");
+        assert_eq!(parsed["vendor"]["tags"][0], "vip");
+        assert_eq!(parsed["vendor"]["tags"][1], 2.0);
+    }
+
+    #[test]
+    fn test_parse_flat_graph_bytes_binary_optg_and_text_fallback() {
+        // Build valid OPTG v1 frame manually (1 node: "Total:", top None, bot None, left None, right "$50.00")
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"OPTG");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let write_str = |b: &mut Vec<u8>, s: Option<&str>| match s {
+            None => b.extend_from_slice(&u32::MAX.to_le_bytes()),
+            Some(t) => {
+                b.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                b.extend_from_slice(t.as_bytes());
+            }
+        };
+        write_str(&mut buf, Some("Total:"));
+        write_str(&mut buf, None);
+        write_str(&mut buf, None);
+        write_str(&mut buf, None);
+        write_str(&mut buf, Some("$50.00"));
+        for coord in [10.0f32, 20.0, 50.0, 32.0] {
+            buf.extend_from_slice(&coord.to_le_bytes());
+        }
+        let parsed = parse_flat_graph_bytes(&buf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "Total:");
+        assert_eq!(parsed[0].top, "None");
+        assert_eq!(parsed[0].right, "$50.00");
+        assert!((parsed[0].x0 - 10.0).abs() < 0.001);
+
+        // Text fallback works via parse_flat_graph_bytes too.
+        let text = b"Total:|None|None|None|$50.00|10.0|20.0|50.0|32.0\n";
+        let parsed_text = parse_flat_graph_bytes(text);
+        assert_eq!(parsed_text.len(), 1);
+        assert_eq!(parsed_text[0].right, "$50.00");
     }
 }

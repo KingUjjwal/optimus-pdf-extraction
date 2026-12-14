@@ -6,7 +6,7 @@
 //! fallback, so the model never has to rediscover column geometry. Adapted
 //! from firecrawl/pdf-inspector `try_build_table_from_columns`.
 
-use crate::geometry::group_rows;
+use crate::geometry::{group_rows, merge_row_fragments, xy_cut_regions};
 use optimus_core::TextSpan;
 
 /// A detected table column with its horizontal extent.
@@ -17,64 +17,93 @@ pub struct TableColumn {
     pub x1: f32,
 }
 
-/// Best-signature candidate: (boundaries, row count, sample rows).
-type BestSignature<'a> = (Vec<u32>, usize, Vec<Vec<&'a TextSpan>>);
-
 /// Column boundaries must align within this many px to count as the same table.
 const BOUNDARY_TOL: u32 = 6;
 
-/// Detect a columnar table in the span set.
-///
-/// Rows are grouped by y-overlap; each row is split into columns at every
-/// x-gap >= 10px. Rows whose column boundaries align within `BOUNDARY_TOL` px
-/// form a cluster; when a cluster holds three or more rows with >= 2 columns,
-/// the table is accepted and the topmost row's texts (the row with the largest
-/// y — PDF coordinates are y-up) become the headers.
-/// Guards reject sparse column groups and numeric-only headers.
+/// Detect the primary columnar table in the span set.
 pub fn detect_table_columns(spans: &[TextSpan]) -> Option<Vec<TableColumn>> {
+    detect_all_tables(spans).into_iter().next()
+}
+
+/// Detect all qualifying columnar tables across pages and XY-cut layout regions,
+/// ordered from largest (most rows) to smallest.
+pub fn detect_all_tables(spans: &[TextSpan]) -> Vec<Vec<TableColumn>> {
+    let regions = xy_cut_regions(spans);
+    let mut tables: Vec<(usize, Vec<TableColumn>)> = Vec::new();
+    for region in regions {
+        let region_spans: Vec<TextSpan> = region.into_iter().cloned().collect();
+        collect_tables_in_region(&region_spans, &mut tables);
+    }
+    if tables.is_empty() {
+        // Whole-span fallback in case an XY-cut gutter split a wide sparse table.
+        collect_tables_in_region(spans, &mut tables);
+    }
+    tables.sort_by_key(|a| std::cmp::Reverse(a.0));
+    tables.into_iter().map(|(_, cols)| cols).collect()
+}
+
+fn collect_tables_in_region(spans: &[TextSpan], out: &mut Vec<(usize, Vec<TableColumn>)>) {
     let rows = group_rows(spans, 4.0);
     if rows.len() < 3 {
-        return None;
+        return;
     }
 
-    // Split every row into column groups at gaps >= 10px, then cluster rows
-    // whose column boundaries align within BOUNDARY_TOL px of each other
-    // (tolerant of jitter in real PDFs).
-    let mut candidates: Vec<(Vec<u32>, Vec<&TextSpan>)> = Vec::new();
+    // Split every merged row into column groups at gaps >= 10px, then cluster rows
+    // whose column boundaries align within BOUNDARY_TOL px of each other.
+    let mut candidates: Vec<(Vec<u32>, Vec<TextSpan>)> = Vec::new();
     for row in &rows {
-        let mut sorted = row.clone();
-        sorted.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let sorted = merge_row_fragments(row);
         if sorted.len() < 2 {
             continue;
         }
         let mut groups: Vec<Vec<&TextSpan>> = Vec::new();
-        let mut current = vec![sorted[0]];
+        let mut current = vec![&sorted[0]];
         for i in 0..sorted.len() - 1 {
             let gap = sorted[i + 1].x0 - sorted[i].x1;
             if gap >= 10.0 {
                 groups.push(std::mem::take(&mut current));
             }
-            current.push(sorted[i + 1]);
+            current.push(&sorted[i + 1]);
         }
         groups.push(current);
         if groups.len() < 2 {
             continue;
         }
+        // A two-column row whose first cell ends with `:` is a `Label: value`
+        // form field (e.g. `First Name:  John`), not a data table row.
+        if groups.len() == 2
+            && groups[0]
+                .last()
+                .is_some_and(|s| s.text.trim().ends_with(':'))
+        {
+            continue;
+        }
         let boundaries: Vec<u32> = groups.iter().map(|g| g[0].x0.round() as u32).collect();
-        candidates.push((boundaries, sorted));
+        let cells: Vec<TextSpan> = groups
+            .into_iter()
+            .map(|g| {
+                let mut joined = g[0].clone();
+                if g.len() > 1 {
+                    joined.text = g
+                        .iter()
+                        .map(|s| s.text.trim())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    joined.x1 = g.last().map_or(joined.x1, |s| s.x1);
+                }
+                joined
+            })
+            .collect();
+        candidates.push((boundaries, cells));
     }
 
-    // Cluster candidates by tolerant boundary alignment. A candidate joins the
-    // first cluster where it is close to *any* member (not just the anchor row),
-    // so gradual column drift merges transitively instead of splitting one table
-    // into sub-threshold clusters.
     let boundaries_close = |a: &[u32], b: &[u32]| {
         a.len() == b.len()
             && a.iter()
                 .zip(b.iter())
                 .all(|(x, y)| (*x as i64 - *y as i64).unsigned_abs() <= BOUNDARY_TOL as u64)
     };
-    let mut clusters: Vec<Vec<(Vec<u32>, Vec<&TextSpan>)>> = Vec::new();
+    let mut clusters: Vec<Vec<(Vec<u32>, Vec<TextSpan>)>> = Vec::new();
     for candidate in &candidates {
         let placed = clusters.iter_mut().find(|cluster| {
             cluster
@@ -87,66 +116,47 @@ pub fn detect_table_columns(spans: &[TextSpan]) -> Option<Vec<TableColumn>> {
         }
     }
 
-    // Pick the largest cluster with >= 3 rows and >= 2 columns.
-    let mut best: Option<BestSignature> = None;
     for cluster in &clusters {
-        let boundaries = &cluster[0].0;
-        if boundaries.len() < 2 || cluster.len() < 3 {
+        if cluster[0].0.len() < 2 || cluster.len() < 3 {
             continue;
         }
-        if best.as_ref().is_none_or(|(_, bc, _)| cluster.len() > *bc) {
-            best = Some((
-                boundaries.clone(),
-                cluster.len(),
-                cluster.iter().map(|(_, r)| r.clone()).collect(),
-            ));
+        let rows: Vec<&Vec<TextSpan>> = cluster.iter().map(|(_, r)| r).collect();
+        let Some(header_row) = rows.last() else {
+            continue;
+        };
+        let header_texts: Vec<String> = header_row
+            .iter()
+            .map(|s| s.text.trim().to_string())
+            .collect();
+        if header_texts.iter().any(|t| t.ends_with(':')) {
+            continue;
         }
-    }
-    let (_boundaries, _count, rows) = best?;
-
-    // Topmost qualifying row = headers. Real PDF coordinates are y-up (the top
-    // of the page has the LARGEST y), and `group_rows` returns rows ascending in
-    // y (bottom-to-top), so the topmost row of the cluster is `rows.last()`.
-    // Taking `rows[0]` previously picked the BOTTOM data row on real documents,
-    // which the header-alpha guard then (correctly) rejected — losing the table.
-    // Rows are already x-sorted (candidates are x-sorted), so `header_texts[i]`
-    // and `row.get(i)` refer to the same column.
-    let header_row = rows.last()?;
-    let header_texts: Vec<String> = header_row
-        .iter()
-        .map(|s| s.text.trim().to_string())
-        .collect();
-    // Reject a data row promoted to headers: require at least half the cells to
-    // be alphabetic (a real header row), not merely one of them.
-    let alpha_headers = header_texts
-        .iter()
-        .filter(|t| t.chars().any(|c| c.is_alphabetic()))
-        .count();
-    if alpha_headers * 2 < header_texts.len() {
-        return None;
-    }
-
-    let mut columns: Vec<TableColumn> = Vec::new();
-    for (i, header) in header_texts.iter().enumerate() {
-        let mut min_x = f32::MAX;
-        let mut max_x = -f32::MAX;
-        for row in &rows {
-            if let Some(cell) = row.get(i) {
-                min_x = min_x.min(cell.x0);
-                max_x = max_x.max(cell.x1);
+        let alpha_headers = header_texts
+            .iter()
+            .filter(|t| t.chars().any(|c| c.is_alphabetic()))
+            .count();
+        if alpha_headers * 2 < header_texts.len() {
+            continue;
+        }
+        let mut columns = Vec::with_capacity(header_texts.len());
+        for (i, header) in header_texts.iter().enumerate() {
+            let mut min_x = f32::MAX;
+            let mut max_x = -f32::MAX;
+            for row in &rows {
+                if let Some(cell) = row.get(i) {
+                    min_x = min_x.min(cell.x0);
+                    max_x = max_x.max(cell.x1);
+                }
             }
+            columns.push(TableColumn {
+                header: header.clone(),
+                x0: min_x,
+                x1: max_x,
+            });
         }
-        columns.push(TableColumn {
-            header: header.clone(),
-            x0: min_x,
-            x1: max_x,
-        });
-    }
-
-    if columns.len() >= 2 {
-        Some(columns)
-    } else {
-        None
+        if columns.len() >= 2 {
+            out.push((cluster.len(), columns));
+        }
     }
 }
 
@@ -277,5 +287,46 @@ mod tests {
         let cols = detect_table_columns(&spans).expect("jittery table");
         assert_eq!(cols.len(), 3);
         assert_eq!(cols[0].header, "Item");
+    }
+
+    #[test]
+    fn detects_multiple_tables_in_one_document() {
+        let mut spans = Vec::new();
+        // Top table
+        for (t, x) in [("Item", 0.0), ("Qty", 120.0)] {
+            spans.push(span(t, x, 500.0));
+        }
+        for row in 0..2 {
+            let y = 480.0 - row as f32 * 20.0;
+            spans.push(span("Part", 0.0, y));
+            spans.push(span("1", 120.0, y));
+        }
+        // Bottom table separated by >24px gutter
+        for (t, x) in [("Tax", 0.0), ("Rate", 120.0), ("Amount", 240.0)] {
+            spans.push(span(t, x, 300.0));
+        }
+        for row in 0..3 {
+            let y = 280.0 - row as f32 * 20.0;
+            spans.push(span("VAT", 0.0, y));
+            spans.push(span("10%", 120.0, y));
+            spans.push(span("$5", 240.0, y));
+        }
+        let all = detect_all_tables(&spans);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].len(), 3);
+        assert_eq!(all[1].len(), 2);
+    }
+
+    #[test]
+    fn two_column_colon_form_is_not_treated_as_table() {
+        let spans = vec![
+            span("First Name:", 50.0, 700.0),
+            span("John", 150.0, 700.0),
+            span("Last Name:", 50.0, 670.0),
+            span("Doe", 150.0, 670.0),
+            span("Department:", 50.0, 640.0),
+            span("Engineering", 150.0, 640.0),
+        ];
+        assert!(detect_table_columns(&spans).is_none());
     }
 }

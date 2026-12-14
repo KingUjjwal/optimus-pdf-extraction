@@ -4,29 +4,33 @@ use crate::observability::{record_llm_call, LlmCallHistory, LlmCallRecord, LlmCa
 use crate::templates;
 use anyhow::Result;
 
-/// A parsed schema field with name and type.
+/// A parsed schema field with name, type, optional table columns, and nested child fields.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SchemaField {
     pub name: String,
     pub field_type: String,
     /// For array fields: (document column label, output key) pairs.
     pub columns: Vec<(String, String)>,
+    /// For nested `object` fields: recursive child schema fields.
+    pub children: Vec<SchemaField>,
 }
 
 /// Parses a schema into fields. Scalar fields are `"key": "type"` strings;
-/// array fields are `"key": {"type": "array", "columns": {"Label": "key", ...}}`.
+/// array fields are `"key": {"type": "array", "columns": {"Label": "key", ...}}`;
+/// nested objects are `"key": {"type": "object", "fields": {...}}` or `"key": {...}`.
 #[tracing::instrument(skip_all)]
 pub fn parse_schema_fields(schema: &str) -> Result<Vec<SchemaField>> {
     let parsed: serde_json::Value = serde_json::from_str(schema)?;
     let obj = parsed
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Schema is not a JSON object"))?;
-    let mut fields = Vec::new();
+    Ok(parse_schema_object(obj))
+}
+
+fn parse_schema_object(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<SchemaField> {
+    let mut fields = Vec::with_capacity(obj.len());
     for (key, val) in obj {
         let obj_val = val.as_object();
-        // An array field is signalled by `columns` OR an explicit `"type":
-        // "array"`. The latter previously fell through to the scalar branch, so
-        // an array without a `columns` map silently became a string field and
-        // the generated module dropped the table.
         let is_array = obj_val.is_some_and(|o| {
             o.contains_key("columns") || o.get("type").and_then(|t| t.as_str()) == Some("array")
         });
@@ -45,18 +49,54 @@ pub fn parse_schema_fields(schema: &str) -> Result<Vec<SchemaField>> {
                 name: key.clone(),
                 field_type: "array".into(),
                 columns,
+                children: Vec::new(),
             });
-        } else {
-            let field_type = val.as_str().unwrap_or("string").to_string();
+            continue;
+        }
+
+        if let Some(o) = obj_val {
+            // Treat `{"type": "string"}` (no fields/properties) as scalar type;
+            // otherwise treat `{"type": "object", "fields": {...}}` or plain nested `{...}` as object.
+            let explicit_type = o.get("type").and_then(|t| t.as_str());
+            if let Some(t) = explicit_type {
+                if !t.eq_ignore_ascii_case("object")
+                    && !o.contains_key("fields")
+                    && !o.contains_key("properties")
+                {
+                    fields.push(SchemaField {
+                        name: key.clone(),
+                        field_type: t.to_string(),
+                        columns: Vec::new(),
+                        children: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            let child_map = o
+                .get("fields")
+                .or_else(|| o.get("properties"))
+                .and_then(|v| v.as_object())
+                .unwrap_or(o);
+            let children = parse_schema_object(child_map);
             fields.push(SchemaField {
                 name: key.clone(),
-                field_type,
+                field_type: "object".into(),
                 columns: Vec::new(),
+                children,
             });
+            continue;
         }
+
+        let field_type = val.as_str().unwrap_or("string").to_string();
+        fields.push(SchemaField {
+            name: key.clone(),
+            field_type,
+            columns: Vec::new(),
+            children: Vec::new(),
+        });
     }
     fields.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(fields)
+    fields
 }
 
 fn build_label(name: &str) -> String {
@@ -183,66 +223,188 @@ fn build_array_block(field: &SchemaField, ident: &str) -> String {
     )
 }
 
+enum LeafSpec<'a> {
+    Scalar {
+        ident: String,
+        label: String,
+    },
+    Array {
+        ident: String,
+        field: &'a SchemaField,
+    },
+}
+
+fn collect_leaf_specs<'a>(
+    fields: &'a [SchemaField],
+    prefix: &str,
+    used: &mut std::collections::HashSet<String>,
+    leaves: &mut Vec<LeafSpec<'a>>,
+) -> Vec<(String, String)> {
+    // Returns list of (json_key, rust_json_value_expr) for one object level.
+    let mut exprs = Vec::with_capacity(fields.len());
+    for field in fields {
+        let base_name = if prefix.is_empty() {
+            field.name.clone()
+        } else {
+            format!("{prefix}_{}", field.name)
+        };
+        let base_ident = sanitize_ident(&base_name);
+        match field.field_type.as_str() {
+            "array" => {
+                let mut candidate = base_ident.clone();
+                let mut suffix = 2u32;
+                loop {
+                    let derived = [
+                        candidate.clone(),
+                        format!("{candidate}_headers"),
+                        format!("{candidate}_cols"),
+                        format!("{candidate}_rows"),
+                        format!("{}_COLS", candidate.to_uppercase()),
+                    ];
+                    if derived.iter().all(|n| !used.contains(n)) {
+                        used.extend(derived);
+                        break;
+                    }
+                    candidate = format!("{base_ident}_{suffix}");
+                    suffix += 1;
+                }
+                let expr = format!("JsonValue::Array({candidate}_rows)");
+                leaves.push(LeafSpec::Array {
+                    ident: candidate,
+                    field,
+                });
+                exprs.push((field.name.clone(), expr));
+            }
+            "object" => {
+                let child_exprs = collect_leaf_specs(&field.children, &base_name, used, leaves);
+                let items: Vec<String> = child_exprs
+                    .into_iter()
+                    .map(|(k, e)| format!("({k:?}.to_string(), {e})"))
+                    .collect();
+                exprs.push((
+                    field.name.clone(),
+                    format!("JsonValue::Object(vec![{}])", items.join(", ")),
+                ));
+            }
+            _ => {
+                let mut candidate = base_ident.clone();
+                let mut suffix = 2u32;
+                while used.contains(&candidate) {
+                    candidate = format!("{base_ident}_{suffix}");
+                    suffix += 1;
+                }
+                used.insert(candidate.clone());
+                let label = format!("{}:", build_label(&field.name));
+                let expr = format!("JsonValue::Str({candidate})");
+                leaves.push(LeafSpec::Scalar {
+                    ident: candidate,
+                    label,
+                });
+                exprs.push((field.name.clone(), expr));
+            }
+        }
+    }
+    exprs
+}
+
 fn build_code_template(fields: &[SchemaField]) -> String {
     if fields.is_empty() {
         return HARDCODED_INVOICE_CODE.to_string();
     }
-    // Resolve each field's Rust identifier exactly once; every emitted binding
-    // (scalars, array state, array consts, JSON keys' values) uses this mapping.
-    let idents = allocate_field_idents(fields);
-    let scalar_fields: Vec<(usize, &SchemaField)> = fields
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.field_type != "array")
-        .collect();
-    let array_fields: Vec<(usize, &SchemaField)> = fields
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.field_type == "array")
-        .collect();
-
-    // Resolve all scalar labels in one indexed pass (`find_label_values`)
-    // instead of one O(N) scan per field.
+    // Single-level flat/array allocations keep collision semantics pinned by
+    // `allocate_field_idents`, while nested objects allocate scoped idents cleanly.
+    let has_nested = fields.iter().any(|f| f.field_type == "object");
     let mut vars = String::new();
-    for (idx, _) in &scalar_fields {
-        vars.push_str(&format!(
-            "    let mut {} = String::from(\"Unknown\");\n",
-            idents[*idx]
-        ));
-    }
-
     let mut if_chain = String::new();
-    if !scalar_fields.is_empty() {
-        let labels: Vec<String> = scalar_fields
+    let mut array_blocks = String::new();
+    let mut emit_fields = String::new();
+
+    if !has_nested {
+        let idents = allocate_field_idents(fields);
+        let scalar_fields: Vec<(usize, &SchemaField)> = fields
             .iter()
-            .map(|(_, f)| format!("{:?}", format!("{}:", build_label(&f.name))))
+            .enumerate()
+            .filter(|(_, f)| f.field_type != "array")
             .collect();
-        if_chain.push_str(&format!("    let __labels = [{}];\n", labels.join(", ")));
-        if_chain.push_str("    let mut __values = find_label_values(&graph, &__labels);\n");
-        for (i, (idx, _)) in scalar_fields.iter().enumerate() {
-            if_chain.push_str(&format!(
-                "    if let Some(val) = __values[{i}].take() {{\n        {} = val;\n    }}\n",
+        let array_fields: Vec<(usize, &SchemaField)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.field_type == "array")
+            .collect();
+
+        for (idx, _) in &scalar_fields {
+            vars.push_str(&format!(
+                "    let mut {} = String::from(\"Unknown\");\n",
                 idents[*idx]
             ));
         }
-    }
 
-    let mut array_blocks = String::new();
-    for (idx, f) in &array_fields {
-        array_blocks.push_str(&build_array_block(f, &idents[*idx]));
-    }
-    let mut emit_fields = String::new();
-    for (idx, f) in &scalar_fields {
-        emit_fields.push_str(&format!(
-            "        ({:?}, JsonValue::Str({})),\n",
-            f.name, idents[*idx]
-        ));
-    }
-    for (idx, f) in &array_fields {
-        emit_fields.push_str(&format!(
-            "        ({:?}, JsonValue::Array({}_rows)),\n",
-            f.name, idents[*idx]
-        ));
+        if !scalar_fields.is_empty() {
+            let labels: Vec<String> = scalar_fields
+                .iter()
+                .map(|(_, f)| format!("{:?}", format!("{}:", build_label(&f.name))))
+                .collect();
+            if_chain.push_str(&format!("    let __labels = [{}];\n", labels.join(", ")));
+            if_chain.push_str("    let mut __values = find_label_values(&graph, &__labels);\n");
+            for (i, (idx, _)) in scalar_fields.iter().enumerate() {
+                if_chain.push_str(&format!(
+                    "    if let Some(val) = __values[{i}].take() {{\n        {} = val;\n    }}\n",
+                    idents[*idx]
+                ));
+            }
+        }
+
+        for (idx, f) in &array_fields {
+            array_blocks.push_str(&build_array_block(f, &idents[*idx]));
+        }
+        for (idx, f) in &scalar_fields {
+            emit_fields.push_str(&format!(
+                "        ({:?}, JsonValue::Str({})),\n",
+                f.name, idents[*idx]
+            ));
+        }
+        for (idx, f) in &array_fields {
+            emit_fields.push_str(&format!(
+                "        ({:?}, JsonValue::Array({}_rows)),\n",
+                f.name, idents[*idx]
+            ));
+        }
+    } else {
+        let mut used: std::collections::HashSet<String> =
+            RESERVED_IDENTS.iter().map(|s| (*s).to_string()).collect();
+        let mut leaves = Vec::new();
+        let top_exprs = collect_leaf_specs(fields, "", &mut used, &mut leaves);
+
+        let mut scalar_specs = Vec::new();
+        for leaf in &leaves {
+            match leaf {
+                LeafSpec::Scalar { ident, label } => {
+                    vars.push_str(&format!(
+                        "    let mut {ident} = String::from(\"Unknown\");\n"
+                    ));
+                    scalar_specs.push((ident.as_str(), label.as_str()));
+                }
+                LeafSpec::Array { ident, field } => {
+                    array_blocks.push_str(&build_array_block(field, ident));
+                }
+            }
+        }
+        if !scalar_specs.is_empty() {
+            let labels: Vec<String> = scalar_specs
+                .iter()
+                .map(|(_, label)| format!("{label:?}"))
+                .collect();
+            if_chain.push_str(&format!("    let __labels = [{}];\n", labels.join(", ")));
+            if_chain.push_str("    let mut __values = find_label_values(&graph, &__labels);\n");
+            for (i, (ident, _)) in scalar_specs.iter().enumerate() {
+                if_chain.push_str(&format!(
+                    "    if let Some(val) = __values[{i}].take() {{\n        {ident} = val;\n    }}\n",
+                ));
+            }
+        }
+        for (name, expr) in top_exprs {
+            emit_fields.push_str(&format!("        ({name:?}, {expr}),\n"));
+        }
     }
 
     format!(
@@ -251,15 +413,10 @@ use optimus_guest::*;
 
 #[no_mangle]
 pub extern "C" fn extract(ptr: *const u8, len: usize) -> *mut u8 {{
-    let graph_str = unsafe {{
+    let graph = unsafe {{
         let slice = std::slice::from_raw_parts(ptr, len);
-        match std::str::from_utf8(slice) {{
-            Ok(s) => s,
-            Err(_) => return std::ptr::null_mut(),
-        }}
+        parse_flat_graph_bytes(slice)
     }};
-
-    let graph = parse_flat_graph(graph_str);
 
 {vars}
 {if_chain}
@@ -374,7 +531,7 @@ pub async fn generate_guest_rust_code(
     Ok((code, usage))
 }
 
-fn extract_code_block(text: &str) -> String {
+pub(crate) fn extract_code_block(text: &str) -> String {
     let trimmed = text.trim();
     if let Some(start) = trimmed.find("```rust") {
         let after = &trimmed[start + 7..];
@@ -447,11 +604,13 @@ mod tests {
                 name: "invoice_number".into(),
                 field_type: "string".into(),
                 columns: Vec::new(),
+                children: Vec::new(),
             },
             SchemaField {
                 name: "total".into(),
                 field_type: "string".into(),
                 columns: Vec::new(),
+                children: Vec::new(),
             },
         ];
         let code = build_code_template(&fields);
@@ -528,6 +687,7 @@ mod tests {
             name: "line items".into(),
             field_type: "string".into(),
             columns: Vec::new(),
+            children: Vec::new(),
         }];
         let code = build_code_template(&fields);
         assert!(code.contains("line_items"));
@@ -630,5 +790,19 @@ mod tests {
         );
         assert!(exact.contains("find_label_value"));
         assert!(!exact.contains("find_label_values"));
+    }
+
+    #[test]
+    fn test_nested_object_schema_parses_and_emits_json_value_object() {
+        let schema = r#"{"vendor":{"type":"object","fields":{"name":"string","tax_id":"string"}},"total":"number"}"#;
+        let fields = parse_schema_fields(schema).unwrap();
+        assert_eq!(fields.len(), 2);
+        let vendor = fields.iter().find(|f| f.name == "vendor").unwrap();
+        assert_eq!(vendor.field_type, "object");
+        assert_eq!(vendor.children.len(), 2);
+        let code = build_code_template(&fields);
+        assert!(code.contains("JsonValue::Object"));
+        assert!(code.contains("\"tax_id\""));
+        assert!(code.contains("find_label_values"));
     }
 }

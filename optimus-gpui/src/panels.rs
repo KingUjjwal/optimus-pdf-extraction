@@ -20,8 +20,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use optimus_gpui::{
-    array_table_columns, format_bytes, grid_cap_status, numbered_lines, parse_schema_field_count,
-    record_cell, short_id, tokenize_rust_line, value_text, RustTokenKind, LLM_PROMPT_GRID_CAP,
+    array_table_columns, format_bytes, grid_cap_status, parse_schema_field_count, record_cell,
+    short_id, tokenize_rust_line, value_text, RustTokenKind, LLM_PROMPT_GRID_CAP,
 };
 
 use crate::{OptimusApp, StatusKind};
@@ -2149,11 +2149,7 @@ impl OptimusApp {
 
                 let entry_code = entry.source_code.clone();
                 let entry_report = entry.compile_report.clone();
-                let entry_json = entry
-                    .record
-                    .as_ref()
-                    .and_then(|r| serde_json::to_string_pretty(r).ok())
-                    .unwrap_or_default();
+                let has_json = entry.record.is_some();
 
                 div()
                     .id(format!("batch-card-{idx}"))
@@ -2256,9 +2252,7 @@ impl OptimusApp {
                         let code_for_view = entry_code.clone();
                         let report_for_view = entry_report.clone();
                         let code_for_copy = entry_code.clone();
-                        let json_for_copy = entry_json.clone();
                         let has_code = !entry.source_code.trim().is_empty();
-                        let has_json = !entry_json.is_empty();
 
                         this.child(Separator::horizontal()).child(
                             div()
@@ -2358,8 +2352,16 @@ impl OptimusApp {
                                                             .label("Copy JSON")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    let json = this
+                                                                        .batch_results
+                                                                        .get(idx)
+                                                                        .and_then(|e| e.record.as_ref())
+                                                                        .and_then(|r| {
+                                                                            serde_json::to_string_pretty(r).ok()
+                                                                        })
+                                                                        .unwrap_or_default();
                                                                     this.copy_to_clipboard(
-                                                                        json_for_copy.clone(),
+                                                                        json,
                                                                         "Copied batch JSON record to clipboard",
                                                                         cx,
                                                                     );
@@ -2430,19 +2432,6 @@ impl OptimusApp {
             format!("Batch Results ({})", self.batch_results.len())
         } else {
             "Extraction Results".into()
-        };
-
-        let copy_payload = if !self.batch_results.is_empty() {
-            let records: Vec<&serde_json::Value> = self
-                .batch_results
-                .iter()
-                .filter_map(|e| e.record.as_ref())
-                .collect();
-            serde_json::to_string_pretty(&records).unwrap_or_default()
-        } else if let Some(ref rec) = self.record {
-            serde_json::to_string_pretty(rec).unwrap_or_default()
-        } else {
-            String::new()
         };
 
         let body: AnyElement = if !self.batch_results.is_empty() {
@@ -2562,9 +2551,22 @@ impl OptimusApp {
                                     .icon(IconName::Copy)
                                     .label("Copy JSON")
                                     .disabled(!has_results)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let payload = if !this.batch_results.is_empty() {
+                                            let records: Vec<&serde_json::Value> = this
+                                                .batch_results
+                                                .iter()
+                                                .filter_map(|e| e.record.as_ref())
+                                                .collect();
+                                            serde_json::to_string_pretty(&records)
+                                                .unwrap_or_default()
+                                        } else if let Some(ref rec) = this.record {
+                                            serde_json::to_string_pretty(rec).unwrap_or_default()
+                                        } else {
+                                            String::new()
+                                        };
                                         this.copy_to_clipboard(
-                                            copy_payload.clone(),
+                                            payload,
                                             "Copied JSON results to clipboard",
                                             cx,
                                         );
@@ -2717,57 +2719,85 @@ impl OptimusApp {
         };
 
         let code_body: AnyElement = if has_code {
-            let line_rows: Vec<AnyElement> = numbered_lines(&displayed_code)
-                .into_iter()
-                .map(|(num, line)| {
-                    div()
-                        .flex()
-                        .items_start()
-                        .min_w_full()
-                        .hover(|s| s.bg(cx.theme().muted.opacity(0.45)))
-                        .child(
-                            div()
-                                .w(px(48.))
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_0p5()
-                                .border_r_1()
-                                .border_color(cx.theme().border)
-                                .text_right()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(num.to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .px_3()
-                                .py_0p5()
-                                .child(render_highlighted_rust_line(&line, cx)),
-                        )
-                        .into_any_element()
-                })
-                .collect();
+            // Virtualize syntax-highlighted rendering via `uniform_list` so only
+            // visible code lines are tokenized per frame (keeps scrolling 60 FPS
+            // even for large multi-table extractors).
+            let code_arc: std::sync::Arc<str> = std::sync::Arc::from(displayed_code);
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut line_start = 0usize;
+            for (idx, b) in code_arc.as_bytes().iter().enumerate() {
+                if *b == b'\n' {
+                    let end = if idx > line_start && code_arc.as_bytes()[idx - 1] == b'\r' {
+                        idx - 1
+                    } else {
+                        idx
+                    };
+                    ranges.push((line_start, end));
+                    line_start = idx + 1;
+                }
+            }
+            if line_start < code_arc.len() {
+                ranges.push((line_start, code_arc.len()));
+            }
+            let ranges_arc = std::sync::Arc::new(ranges);
+            let line_count = ranges_arc.len();
 
             div()
                 .id("code-scroll")
                 .flex_1()
                 .min_h(px(160.))
-                .overflow_y_scroll()
-                .overflow_x_scroll()
                 .border_1()
                 .border_color(cx.theme().border)
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().secondary)
+                .overflow_hidden()
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_full()
-                        .py_2()
-                        .children(line_rows),
+                    uniform_list(
+                        "code-lines-list",
+                        line_count,
+                        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                            let mono = cx.theme().mono_font_family.clone();
+                            let border = cx.theme().border;
+                            let muted_fg = cx.theme().muted_foreground;
+                            let hover_bg = cx.theme().muted.opacity(0.45);
+                            range
+                                .filter_map(|idx| {
+                                    let &(start, end) = ranges_arc.get(idx)?;
+                                    let line = &code_arc[start..end];
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .min_w_full()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(
+                                                div()
+                                                    .w(px(48.))
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .border_r_1()
+                                                    .border_color(border)
+                                                    .text_right()
+                                                    .text_xs()
+                                                    .font_family(mono.clone())
+                                                    .text_color(muted_fg)
+                                                    .child((idx + 1).to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_0p5()
+                                                    .child(render_highlighted_rust_line(line, cx)),
+                                            ),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full(),
                 )
                 .into_any_element()
         } else {
@@ -3508,44 +3538,69 @@ impl OptimusApp {
         let scale = ((CANVAS_W - pad * 2.0) / page_w).min((CANVAS_H - pad * 2.0) / page_h);
         let offset_x = (CANVAS_W - page_w * scale) / 2.0;
 
-        let boxes: Vec<AnyElement> = self
-            .spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| span.page.unwrap_or(1) == current)
-            .map(|(index, span)| {
-                let selected = self.preview_span == Some(index);
-                let left = offset_x + (span.x0 - min_x) * scale;
-                let top = pad + (max_y - span.y1) * scale;
-                let width = ((span.x1 - span.x0) * scale).max(2.0);
-                let height = ((span.y1 - span.y0) * scale).max(2.0);
-                div()
-                    .id(format!("preview-span-{index}"))
-                    .absolute()
-                    .left(px(left))
-                    .top(px(top))
-                    .w(px(width))
-                    .h(px(height))
-                    .bg(if selected {
-                        cx.theme().warning.opacity(0.42)
+        // Collect pre-projected page rects once; paint in a single GPU `canvas()`
+        // pass and hit-test clicks directly against rects instead of creating
+        // N interactive GPUI child elements per page.
+        #[derive(Clone)]
+        struct PreviewRect {
+            span_idx: usize,
+            left: f32,
+            top: f32,
+            width: f32,
+            height: f32,
+            selected: bool,
+        }
+
+        let rects: std::sync::Arc<Vec<PreviewRect>> = std::sync::Arc::new(
+            self.spans
+                .iter()
+                .enumerate()
+                .filter(|(_, span)| span.page.unwrap_or(1) == current)
+                .map(|(index, span)| PreviewRect {
+                    span_idx: index,
+                    left: offset_x + (span.x0 - min_x) * scale,
+                    top: pad + (max_y - span.y1) * scale,
+                    width: ((span.x1 - span.x0) * scale).max(2.0),
+                    height: ((span.y1 - span.y0) * scale).max(2.0),
+                    selected: self.preview_span == Some(index),
+                })
+                .collect(),
+        );
+        let origin_cell = std::rc::Rc::new(std::cell::Cell::new(point(px(0.), px(0.))));
+        let origin_for_canvas = origin_cell.clone();
+        let origin_for_click = origin_cell;
+        let rects_for_paint = rects.clone();
+        let rects_for_click = rects;
+
+        let preview_fill = cx.theme().primary.opacity(0.20);
+        let preview_border = cx.theme().primary.opacity(0.60);
+        let sel_fill = cx.theme().warning.opacity(0.42);
+        let sel_border = cx.theme().warning;
+
+        let span_canvas = canvas(
+            move |bounds, _window, _cx| {
+                origin_for_canvas.set(bounds.origin);
+            },
+            move |bounds, _, window, _cx| {
+                for r in rects_for_paint.iter() {
+                    let rect_bounds = Bounds::new(
+                        point(bounds.origin.x + px(r.left), bounds.origin.y + px(r.top)),
+                        size(px(r.width), px(r.height)),
+                    );
+                    let (bg, border) = if r.selected {
+                        (sel_fill, sel_border)
                     } else {
-                        cx.theme().primary.opacity(0.20)
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        cx.theme().warning
-                    } else {
-                        cx.theme().primary.opacity(0.60)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview_span = Some(index);
-                        this.preview_page = current;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+                        (preview_fill, preview_border)
+                    };
+                    window.paint_quad(
+                        fill(rect_bounds, bg)
+                            .border_color(border)
+                            .border_widths(Edges::all(px(1.))),
+                    );
+                }
+            },
+        )
+        .size_full();
 
         let inspector: AnyElement = if let Some(span) =
             self.preview_span.and_then(|idx| self.spans.get(idx))
@@ -3629,11 +3684,30 @@ impl OptimusApp {
                             .w(px(CANVAS_W))
                             .h(px(CANVAS_H))
                             .overflow_hidden()
+                            .cursor_pointer()
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)
                             .rounded(cx.theme().radius_lg)
-                            .children(boxes),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    let origin = origin_for_click.get();
+                                    let lx = f32::from(event.position.x - origin.x);
+                                    let ly = f32::from(event.position.y - origin.y);
+                                    if let Some(hit) = rects_for_click.iter().rev().find(|r| {
+                                        lx >= r.left
+                                            && lx <= r.left + r.width
+                                            && ly >= r.top
+                                            && ly <= r.top + r.height
+                                    }) {
+                                        this.preview_span = Some(hit.span_idx);
+                                        this.preview_page = current;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(span_canvas),
                     )
                     .child(inspector),
             )

@@ -3,18 +3,27 @@ use optimus_eval::evaluate_corpus;
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
-    let fixtures = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("optimus-core/tests/fixtures"));
+    let mut fixtures = None;
+    let mut extract = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--extract" {
+            extract = true;
+        } else {
+            anyhow::ensure!(
+                fixtures.is_none(),
+                "usage: optimus-eval [--extract] [fixtures-dir]"
+            );
+            fixtures = Some(PathBuf::from(arg));
+        }
+    }
+    let fixtures = fixtures.unwrap_or_else(|| PathBuf::from("optimus-core/tests/fixtures"));
 
     let results = evaluate_corpus(&fixtures)?;
     if results.is_empty() {
-        eprintln!(
+        anyhow::bail!(
             "No scored fixtures found in {:?} (need `<name>.pdf` + `<name>.ground_truth.json`)",
             fixtures
         );
-        return Ok(());
     }
 
     println!(
@@ -46,6 +55,9 @@ fn main() -> Result<()> {
             "",
             f1_sum / results.len() as f64
         );
+    }
+    if extract {
+        optimus_eval::evaluate_extraction(&fixtures)?;
     }
     Ok(())
 }

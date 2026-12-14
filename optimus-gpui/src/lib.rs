@@ -56,10 +56,11 @@ pub fn format_bytes(bytes: usize) -> String {
 /// preserving first-seen key order so tables stay readable.
 pub fn array_table_columns(items: &[serde_json::Value]) -> Vec<String> {
     let mut columns = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items {
         if let Some(map) = item.as_object() {
             for key in map.keys() {
-                if !columns.contains(key) {
+                if seen.insert(key.as_str()) {
                     columns.push(key.clone());
                 }
             }

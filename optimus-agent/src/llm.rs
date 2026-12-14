@@ -97,6 +97,22 @@ struct ChatChoiceMessage {
     reasoning: Option<String>,
 }
 
+/// Error returned when an LLM response is rejected (e.g. empty reasoning content)
+/// after the provider still reported token consumption.
+#[derive(Debug)]
+pub(crate) struct LlmBilledError {
+    pub message: String,
+    pub usage: TokenUsage,
+}
+
+impl std::fmt::Display for LlmBilledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LlmBilledError {}
+
 fn extract_chat_content(choice: ChatChoice) -> Result<String> {
     let has_reasoning = choice
         .message
@@ -214,11 +230,16 @@ impl ProviderBase {
         // Code generation (especially a full table extractor) routinely takes
         // over 90 seconds on reasoning-capable models; time out only after a
         // generous window so the compile loop is not starved by transport.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(180))
+                    .connect_timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone();
         let base_url = config.base_url.trim_end_matches('/').to_string();
         let mut extra_headers = Vec::new();
         if let Some(session) = session_id_for(&base_url) {
@@ -385,6 +406,8 @@ impl LlmProvider for ChatProvider {
             max_tokens: self.base.max_tokens,
             temperature,
         };
+        // Serialize once outside the retry loop instead of re-serializing on every 429/5xx retry.
+        let body_bytes = serde_json::to_vec(&body)?;
 
         let response = self
             .base
@@ -396,7 +419,7 @@ impl LlmProvider for ChatProvider {
                         .post(&endpoint)
                         .header("Authorization", format!("Bearer {}", self.base.api_key))
                         .header("Content-Type", "application/json")
-                        .json(&body);
+                        .body(body_bytes.clone());
                     for (name, value) in &self.base.extra_headers {
                         req = req.header(name, value);
                     }
@@ -419,14 +442,7 @@ impl LlmProvider for ChatProvider {
         }
 
         let resp: ChatResponse = response.json().await?;
-        let choice = resp
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("LLM response contained no choices"))?;
-        let content = extract_chat_content(choice)?;
-
-        let usage = if let Some(u) = resp.usage {
+        let reported_usage = resp.usage.as_ref().map(|u| {
             let input_tokens = u.prompt_tokens.unwrap_or(0) as usize;
             let output_tokens = u.completion_tokens.unwrap_or(0) as usize;
             TokenUsage {
@@ -434,9 +450,33 @@ impl LlmProvider for ChatProvider {
                 output_tokens,
                 estimated_cost_cents: self.base.compute_cost(input_tokens, output_tokens),
             }
-        } else {
-            self.base.fallback_usage(system, user, &content)
+        });
+        let choice = resp.choices.into_iter().next().ok_or_else(|| {
+            let msg = "LLM response contained no choices".to_string();
+            if let Some(usage) = reported_usage.clone() {
+                anyhow::Error::new(LlmBilledError {
+                    message: msg,
+                    usage,
+                })
+            } else {
+                anyhow::anyhow!(msg)
+            }
+        })?;
+        let content = match extract_chat_content(choice) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(usage) = reported_usage {
+                    return Err(anyhow::Error::new(LlmBilledError {
+                        message: e.to_string(),
+                        usage,
+                    }));
+                }
+                return Err(e);
+            }
         };
+
+        let usage =
+            reported_usage.unwrap_or_else(|| self.base.fallback_usage(system, user, &content));
 
         tracing::info!(
             "LLM response ← {} | {} chars | in={} tok | out={} tok | ~${:.4}",
@@ -513,6 +553,7 @@ impl LlmProvider for AnthropicProvider {
             max_tokens: self.base.max_tokens,
             temperature,
         };
+        let body_bytes = serde_json::to_vec(&body)?;
 
         let response = self
             .base
@@ -525,7 +566,7 @@ impl LlmProvider for AnthropicProvider {
                         .header("x-api-key", &self.base.api_key)
                         .header("anthropic-version", "2023-06-01")
                         .header("Content-Type", "application/json")
-                        .json(&body);
+                        .body(body_bytes.clone());
                     for (name, value) in &self.base.extra_headers {
                         req = req.header(name, value);
                     }
@@ -548,19 +589,7 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let resp: AnthropicResponse = response.json().await?;
-        let content = resp
-            .content
-            .into_iter()
-            .next()
-            .map(|c| c.text)
-            .ok_or_else(|| anyhow::anyhow!("Anthropic response contained no content blocks"))?;
-        if content.trim().is_empty() {
-            return Err(anyhow::anyhow!(
-                "Anthropic returned empty content (possibly truncated); increase max_tokens"
-            ));
-        }
-
-        let usage = if let Some(u) = resp.usage {
+        let reported_usage = resp.usage.as_ref().map(|u| {
             let input_tokens = u.input_tokens.unwrap_or(0) as usize;
             let output_tokens = u.output_tokens.unwrap_or(0) as usize;
             TokenUsage {
@@ -568,9 +597,38 @@ impl LlmProvider for AnthropicProvider {
                 output_tokens,
                 estimated_cost_cents: self.base.compute_cost(input_tokens, output_tokens),
             }
-        } else {
-            self.base.fallback_usage(system, user, &content)
-        };
+        });
+        let content = resp
+            .content
+            .into_iter()
+            .next()
+            .map(|c| c.text)
+            .ok_or_else(|| {
+                let msg = "Anthropic response contained no content blocks".to_string();
+                if let Some(usage) = reported_usage.clone() {
+                    anyhow::Error::new(LlmBilledError {
+                        message: msg,
+                        usage,
+                    })
+                } else {
+                    anyhow::anyhow!(msg)
+                }
+            })?;
+        if content.trim().is_empty() {
+            let msg = "Anthropic returned empty content (possibly truncated); increase max_tokens"
+                .to_string();
+            return Err(if let Some(usage) = reported_usage {
+                anyhow::Error::new(LlmBilledError {
+                    message: msg,
+                    usage,
+                })
+            } else {
+                anyhow::anyhow!(msg)
+            });
+        }
+
+        let usage =
+            reported_usage.unwrap_or_else(|| self.base.fallback_usage(system, user, &content));
 
         tracing::info!(
             "LLM response ← {} | {} chars | in={} tok | out={} tok | ~${:.4}",

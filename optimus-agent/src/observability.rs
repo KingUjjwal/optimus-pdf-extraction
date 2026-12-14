@@ -85,6 +85,44 @@ pub struct LlmCallHistory {
     inner: Arc<Mutex<VecDeque<LlmCallRecord>>>,
     max_entries: usize,
     persist_path: Option<std::path::PathBuf>,
+    writer_tx: Option<std::sync::mpsc::SyncSender<String>>,
+    stats_cache: Mutex<Option<LlmAggregateStats>>,
+}
+
+fn spawn_history_writer(path: std::path::PathBuf) -> std::sync::mpsc::SyncSender<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+    let _ = std::thread::Builder::new()
+        .name("optimus-llm-history-writer".into())
+        .spawn(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok();
+            while let Ok(line) = rx.recv() {
+                if file.is_none() {
+                    file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .ok();
+                }
+                if let Some(ref mut f) = file {
+                    if let Err(e) = writeln!(f, "{}", line) {
+                        tracing::warn!("Failed to persist LLM call record: {}", e);
+                    }
+                    // Batch flush when channel drains so back-to-back calls coalesce syscalls.
+                    while let Ok(extra) = rx.try_recv() {
+                        if let Err(e) = writeln!(f, "{}", extra) {
+                            tracing::warn!("Failed to persist LLM call record: {}", e);
+                            break;
+                        }
+                    }
+                    let _ = f.flush();
+                }
+            }
+        });
+    tx
 }
 
 impl LlmCallHistory {
@@ -94,6 +132,8 @@ impl LlmCallHistory {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             max_entries,
             persist_path: None,
+            writer_tx: None,
+            stats_cache: Mutex::new(None),
         }
     }
 
@@ -102,6 +142,7 @@ impl LlmCallHistory {
         let mut history = Self::new(max_entries);
         history.load_from_disk(path);
         history.persist_path = Some(path.to_path_buf());
+        history.writer_tx = Some(spawn_history_writer(path.to_path_buf()));
         history
     }
 
@@ -157,15 +198,23 @@ impl LlmCallHistory {
 
     #[tracing::instrument(skip_all)]
     pub fn push(&self, record: LlmCallRecord) {
+        let serialized = if self.writer_tx.is_some() || self.persist_path.is_some() {
+            serde_json::to_string(&record).ok()
+        } else {
+            None
+        };
         {
             let mut inner = self.lock_inner();
-            inner.push_back(record.clone());
+            inner.push_back(record);
             while inner.len() > self.max_entries {
                 inner.pop_front();
             }
         }
-        if let Some(ref path) = self.persist_path {
-            if let Ok(json) = serde_json::to_string(&record) {
+        *self.stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(json) = serialized {
+            if let Some(ref tx) = self.writer_tx {
+                let _ = tx.try_send(json);
+            } else if let Some(ref path) = self.persist_path {
                 if let Err(e) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -186,38 +235,48 @@ impl LlmCallHistory {
 
     #[tracing::instrument(skip_all)]
     pub fn aggregate(&self) -> LlmAggregateStats {
-        let inner = self.lock_inner();
-        let total_calls = inner.len() as u64;
-        let successful_calls = inner.iter().filter(|r| r.success).count() as u64;
-        let failed_calls = total_calls - successful_calls;
-        // Saturating accumulation: a long history must not overflow (a debug
-        // panic / release wrap on u32 cost or usize tokens).
-        let total_input_tokens = inner.iter().fold(0usize, |acc, r| {
-            acc.saturating_add(r.token_usage.input_tokens)
-        });
-        let total_output_tokens = inner.iter().fold(0usize, |acc, r| {
-            acc.saturating_add(r.token_usage.output_tokens)
-        });
-        let total_cost_cents = inner.iter().fold(0u32, |acc, r| {
-            acc.saturating_add(r.token_usage.estimated_cost_cents)
-        });
-        let total_latency_ms = inner
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.latency_ms));
-        let avg_latency_ms = if total_calls > 0 {
-            total_latency_ms as f64 / total_calls as f64
-        } else {
-            0.0
-        };
-        LlmAggregateStats {
-            total_calls,
-            successful_calls,
-            failed_calls,
-            total_input_tokens,
-            total_output_tokens,
-            total_cost_cents,
-            avg_latency_ms,
+        if let Some(cached) = self
+            .stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return cached.clone();
         }
+        let computed = {
+            let inner = self.lock_inner();
+            let total_calls = inner.len() as u64;
+            let successful_calls = inner.iter().filter(|r| r.success).count() as u64;
+            let failed_calls = total_calls - successful_calls;
+            let total_input_tokens = inner.iter().fold(0usize, |acc, r| {
+                acc.saturating_add(r.token_usage.input_tokens)
+            });
+            let total_output_tokens = inner.iter().fold(0usize, |acc, r| {
+                acc.saturating_add(r.token_usage.output_tokens)
+            });
+            let total_cost_cents = inner.iter().fold(0u32, |acc, r| {
+                acc.saturating_add(r.token_usage.estimated_cost_cents)
+            });
+            let total_latency_ms = inner
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.latency_ms));
+            let avg_latency_ms = if total_calls > 0 {
+                total_latency_ms as f64 / total_calls as f64
+            } else {
+                0.0
+            };
+            LlmAggregateStats {
+                total_calls,
+                successful_calls,
+                failed_calls,
+                total_input_tokens,
+                total_output_tokens,
+                total_cost_cents,
+                avg_latency_ms,
+            }
+        };
+        *self.stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(computed.clone());
+        computed
     }
 }
 
@@ -325,10 +384,17 @@ pub async fn record_llm_call_with_temperature(
         }
         Err(e) => {
             let error_kind = classify_llm_error(e);
+            let billed_usage = e
+                .downcast_ref::<crate::llm::LlmBilledError>()
+                .map(|b| b.usage.clone())
+                .unwrap_or_default();
             tracing::warn!(
                 llm.call_type = %call_type,
                 llm.model = %provider.model_name(),
                 llm.latency_ms = latency_ms,
+                llm.input_tokens = billed_usage.input_tokens,
+                llm.output_tokens = billed_usage.output_tokens,
+                llm.cost_cents = billed_usage.estimated_cost_cents,
                 llm.status = "error",
                 llm.error_kind = %error_kind,
                 "LLM call failed",
@@ -340,7 +406,7 @@ pub async fn record_llm_call_with_temperature(
                 user_chars: user.len(),
                 response_chars: 0,
                 latency_ms,
-                token_usage: crate::config::TokenUsage::default(),
+                token_usage: billed_usage,
                 success: false,
                 error_kind: Some(error_kind),
                 error_message: Some(e.to_string()),
@@ -531,5 +597,53 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(history.recent(1)[0].temperature, Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn record_llm_call_preserves_billed_tokens_on_error() {
+        struct BilledErrorLlm;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for BilledErrorLlm {
+            async fn complete(&self, _system: &str, _user: &str) -> Result<(String, TokenUsage)> {
+                Err(crate::llm::LlmBilledError {
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 45,
+                        estimated_cost_cents: 3,
+                    },
+                    message: "empty completion".into(),
+                }
+                .into())
+            }
+
+            fn model_name(&self) -> &str {
+                "mock-billed-err"
+            }
+
+            fn cost_config(&self) -> (f64, f64) {
+                (0.0, 0.0)
+            }
+        }
+
+        let history = LlmCallHistory::new(4);
+        let res = record_llm_call_with_temperature(
+            &BilledErrorLlm,
+            LlmCallType::CodeGeneration,
+            "sys",
+            "usr",
+            None,
+            Some(&history),
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+
+        let agg = history.aggregate();
+        assert_eq!(agg.total_calls, 1);
+        assert_eq!(agg.failed_calls, 1);
+        assert_eq!(agg.total_input_tokens, 120);
+        assert_eq!(agg.total_output_tokens, 45);
+        assert_eq!(agg.total_cost_cents, 3);
     }
 }

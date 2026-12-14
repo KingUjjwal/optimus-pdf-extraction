@@ -1,5 +1,6 @@
 {
   "fields": ["revenue", "ebitda", "cac", "metrics", "summary"],
+  "values": {"revenue": "$1M", "ebitda": "$200k", "cac": "$150"},
   "kv": [
     ["Revenue", "$1M"],
     ["EBITDA", "$200k"],

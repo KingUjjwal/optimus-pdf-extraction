@@ -1,8 +1,10 @@
 # Optimus
 
+See the [project goal](docs/project-goal.md) for the intended onboarding and batch extraction workflow, and the [performance plan](docs/first-principles-performance-plan.md) for release gates and benchmarks.
+
 **High-Throughput Spatial Layout Analyzer & Agentic Guest Compiler Loop**
 
-Optimus combines **R-Tree spatial indexing**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, and **agentic JIT guest code compilation (Rust → WASM)** for fast, sandboxed, accurate document extraction.
+Optimus combines **O(N log N) sweep spatial graphs**, **invariant layout fingerprinting (BLAKE3)**, **LLM + heuristic schema inference**, **agentic JIT guest code compilation (Rust → WASM)**, and a parity-verified **Tier-1 declarative plan** fast path for fast, sandboxed, accurate document extraction.
 
 Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~263 tests, 8 Rust crates, 60+ Make targets.
 
@@ -37,7 +39,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 
 | Crate | Purpose | Key Capabilities |
 |-------|---------|-----------------|
-| `optimus-core` | Ingestion & Spatial Mapping | Path-based pdf_oxide extraction (no mmap), R-Tree (rstar) spatial graph, ASCII/Markdown grid downsampling |
+| `optimus-core` | Ingestion & Spatial Mapping | Path-based pdf_oxide extraction (no mmap), sorted-sweep spatial graph with outlier bands, sparse ASCII/Markdown grid, single-pass quality/classification |
 | `optimus-router` | Layout Fingerprinting & Routing | Anchor detection (colon/heuristic/regex), BLAKE3 invariant hashing, lock-free filesystem layout cache (`{cache_dir}/{layout_id}.wasm`), cache health validation/repair |
 | `optimus-agent` | Agentic Compiler Loop | LLM + heuristic schema inference, dynamic guest Rust code generation, self-correcting compile LLM feedback loop, cost tracking, token budgets |
 | `optimus-runtime` | High-Throughput Execution | Wasmtime sandbox (Cranelift), zero-copy FFI, pre-compilation module cache, Rayon parallel pipeline, Arrow RecordBatch output |
@@ -57,8 +59,8 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - Text-quality gating: U+FFFD / dollar-as-space / substitution-cipher garble / CID-C1 detectors with per-page OCR reasons (`text_quality.rs`)
 - PDF type classification: text / scanned / image / mixed via lopdf content-stream sampling, with span-based fallback (`classify.rs`)
 - Multi-page stacking in one y-up space: pages are placed downward by their MediaBox height + 50px, so descending y is reading order and sparse pages never overlap the next
-- O(N log N) R-Tree spatial indexing (`rstar`)
-- Cardinal neighbor detection (top/bottom/left/right, 5px tolerance)
+- O(N log N) spatial graph via sorted axis sweeps plus wide/tall outlier bands (no R-Tree)
+- Cardinal neighbor detection (top/bottom/left/right) with direction-band filtering and non-finite coordinate safety
 - ASCII + Markdown grid generation with configurable bucket sizes + `--font-stats--` footer + `compact_grid` token savings
 
 ### Layout Fingerprinting
@@ -75,21 +77,22 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - **Manual**: JSON editor with validation in Schema tab
 
 ### WASM Compilation
-- LLM generates custom Rust guest code from schema + spatial graph
-- `cargo build --target wasm32-unknown-unknown --release` compilation
+- LLM generates custom Rust guest code (flat scalars, nested objects, typed column arrays) from schema + spatial graph
+- Direct `rustc --target wasm32-unknown-unknown` fast path against a cached guest rlib, with `cargo build` fallback
 - Self-correcting loop: rustc errors → LLM fix prompt → retry (exponential backoff, max 5 attempts)
-- Extraction validation loop: runs WASM, checks all schema fields present, LLM fix if missing (max 3 attempts)
-- Artifact caching: `{cache_dir}/{layout_id}.wasm` plus `{cache_dir}/{layout_id}/` with `source.rs`, `manifest.json`, `compile_attempts.json`
+- Extraction validation loop: runs WASM, checks all schema fields present and non-empty, runs counterfactual value mutations to reject hardcoded literals, LLM fix if needed (max 3 attempts)
+- Tier-1 declarative `ExtractionPlan` fast path: for supported schemas it is persisted only after exact JSON parity against WASM on the sample and mutated graph, bound to `wasm_blake3`; unsupported schemas stay on Rust→WASM
+- Artifact caching: `{cache_dir}/{layout_id}.wasm` plus `{cache_dir}/{layout_id}/` with `source.rs`, `manifest.json`, optional `plan.json`, `compile_attempts.json`, and coexist schema variants under `variants/`; same-layout compiles use cross-process locking and preserve the published artifact while a replacement builds
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=7`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from
+- Cache versioning (`CACHE_VERSION=8`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from; v8 uses the compact `OPTG` binary graph payload with text fallback
 
 ### High-Throughput Extraction
-- Wasmtime JIT execution (Cranelift `OptLevel::Speed`)
-- Module pre-compilation cache (`Arc<RwLock<HashMap<String, CachedModule>>>`)
+- Wasmtime JIT execution (Cranelift `OptLevel::Speed`) with pooling allocator and pre-instantiated module cache
+- Stat-based memory fast path (`wasm_len`/`mtime`, manifest, plan) avoiding repeated hashing on warm hits
 - Zero-copy FFI: alloc→write→extract→free_buf
 - Rayon-parallel pipeline (`process_pdfs_parallel`, `process_pdfs_streaming`)
-- Dynamic `ExtractedRecord` via `HashMap<String, String>`
-- Apache Arrow RecordBatch output (dynamic schema; `arrow-array` + `arrow-schema`)
+- Dynamic `ExtractedRecord` via `HashMap<String, serde_json::Value>`
+- Typed Apache Arrow RecordBatch output (`build_typed_arrow_record_batch` infers Float64/Boolean/Utf8; `arrow-array` + `arrow-schema`)
 
 ### Native Desktop App (GPUI Kit)
 - Native, GPU-accelerated Rust UI — no webview, no IPC bridge
@@ -98,9 +101,9 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - **Compile** the LLM/template extraction module and **Extract** in-process with Wasmtime
 - Activity log, provider/model status, PDF type, OCR/quality warnings
 - Results pane for scalar fields, `_confidence` levels, and transaction/line-item rows
-- **Batch PDFs** multi-file pipeline with per-file success, layout, field count and cached status
-- **Export CSV** for single-document and batch results, written next to the source by default
-- **Layout preview** maps span boxes per page with page selection and click-to-inspect bounds
+- **Batch PDFs** multi-file pipeline with bounded parallel warm preparation, per-file success, layout, field count, cached status, code/compiler inspector, and CSV export
+- **Layout preview** paints span boxes on a GPU canvas per page with page selection and click-to-inspect bounds
+- **Code & Compiler tab** virtualized syntax-highlighted Rust viewer, attempt history, and compiler output drawer
 - **Recent files** persist to `{cache_dir}/recent.json` and reopen with one click
 - **Settings** screen for API key/base URL/model/token budget, saved to `{cache_dir}/config.json`
 - Cache directory under the OS data dir; `optimus.toml` and env overrides still apply
@@ -193,7 +196,7 @@ make outdated           # Check for outdated deps
    └─ extract_spans → TextSpan[] (x0,y0,x1,y1,text)
 
 2. Build Spatial Graph
-   └─ R-Tree corridor queries → SpatialGraph { nodes: SpatialNode[] }
+   └─ Sorted sweep neighbor queries (with outlier bands) → SpatialGraph { nodes: SpatialNode[] }
    └─ Each node: nearest_top, nearest_bottom, nearest_left, nearest_right
 
 3. Layout Fingerprint
@@ -298,7 +301,7 @@ property tests in `optimus-core` and libFuzzer targets under `fuzz/`.
 | Desktop framework | GPUI Kit 0.10 (GPUI + gpui-component) |
 | Native file dialog | `rfd` |
 | PDF ingestion | `pdf_oxide` (path-based extraction, no mmap) |
-| Spatial indexing | `rstar` (R-Tree) |
+| Spatial indexing | sorted sweeps + outlier bands (no R-Tree) |
 | Hashing | BLAKE3 |
 | Layout cache | Filesystem (`{cache_dir}/{layout_id}.wasm`, atomic writes) |
 | LLM | OpenAI-compatible / Anthropic (via reqwest) |

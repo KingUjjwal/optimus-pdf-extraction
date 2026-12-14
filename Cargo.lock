@@ -5447,8 +5447,12 @@ dependencies = [
  "anyhow",
  "optimus-agent",
  "optimus-core",
+ "optimus-runtime",
+ "rayon",
  "serde",
  "serde_json",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -5461,6 +5465,7 @@ dependencies = [
  "optimus-core",
  "optimus-router",
  "optimus-runtime",
+ "rayon",
  "rfd",
  "serde_json",
  "tokio",
@@ -5496,6 +5501,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "blake3",
+ "criterion",
  "optimus-agent",
  "optimus-core",
  "optimus-router",

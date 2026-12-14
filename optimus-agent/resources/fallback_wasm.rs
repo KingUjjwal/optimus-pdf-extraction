@@ -2,15 +2,10 @@ use optimus_guest::*;
 
 #[no_mangle]
 pub extern "C" fn extract(ptr: *const u8, len: usize) -> *mut u8 {
-    let graph_str = unsafe {
+    let graph = unsafe {
         let slice = std::slice::from_raw_parts(ptr, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(_) => return std::ptr::null_mut(),
-        }
+        parse_flat_graph_bytes(slice)
     };
-
-    let graph = parse_flat_graph(graph_str);
 
     let mut invoice_number = String::from("Unknown");
     let mut date = String::from("Unknown");

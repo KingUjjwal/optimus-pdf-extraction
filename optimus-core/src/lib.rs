@@ -1,4 +1,4 @@
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::{RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -107,7 +107,24 @@ pub struct SpatialGraph {
     pub nodes: Vec<SpatialNode>,
 }
 
-/// Wrapper enabling TextSpan insertion into an R-Tree.
+/// A document's extracted spans together with its pre-built spatial graph,
+/// shared via `Arc<[TextSpan]>` across downstream layout/detection/extraction stages.
+#[derive(Debug, Clone)]
+pub struct PreparedDocument {
+    pub spans: std::sync::Arc<[TextSpan]>,
+    pub graph: SpatialGraph,
+}
+
+impl PreparedDocument {
+    #[tracing::instrument(level = "debug", skip_all, fields(span_count))]
+    pub fn from_spans(spans: Vec<TextSpan>) -> Self {
+        let spans: std::sync::Arc<[TextSpan]> = spans.into();
+        let graph = build_spatial_graph(&spans);
+        Self { spans, graph }
+    }
+}
+
+/// Wrapper enabling TextSpan insertion into an R-Tree (kept for public compatibility).
 #[derive(Debug, Clone)]
 pub struct RTreeSpan {
     pub index: usize,
@@ -141,17 +158,37 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
     // memory-map here was dead weight (pdf_oxide re-opens by path anyway).
     File::open(&path).map_err(ExtractionError::PdfOpenFailed)?;
 
-    match pdf_oxide::PdfDocument::open(&path) {
+    extract_document_spans(pdf_oxide::PdfDocument::open(&path))
+}
+
+fn extract_document_spans(
+    document: pdf_oxide::Result<pdf_oxide::PdfDocument>,
+) -> Result<Vec<TextSpan>> {
+    extract_document_spans_with_stats(document).map(|(spans, _, _)| spans)
+}
+
+fn extract_document_spans_with_stats(
+    document: pdf_oxide::Result<pdf_oxide::PdfDocument>,
+) -> Result<(Vec<TextSpan>, u32, bool)> {
+    match document {
         Ok(doc) => {
             let mut spans = Vec::new();
             let page_count = doc
                 .page_count()
                 .map_err(|e| ExtractionError::PdfParseFailed(e.to_string()))?;
+            let mut all_pages_have_spans = page_count > 0;
+            let mut min_page_spans = usize::MAX;
             // Top edge of the next page to stack. Page 1 is anchored at y=0;
             // every later page is shifted down by its own height plus the gap.
             let mut next_top = -PAGE_STACK_GAP;
             for page_num in 0..page_count {
                 let raw_spans = doc.extract_spans(page_num).unwrap_or_default();
+                if raw_spans.is_empty() {
+                    all_pages_have_spans = false;
+                    min_page_spans = 0;
+                } else {
+                    min_page_spans = min_page_spans.min(raw_spans.len());
+                }
 
                 // The real page height makes blank/sparse pages occupy a full
                 // slot so a later page can never overlap them. Fall back to the
@@ -183,9 +220,9 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
                 };
                 next_top = offset_y - PAGE_STACK_GAP;
 
-                for s in &raw_spans {
+                for s in raw_spans {
                     spans.push(TextSpan {
-                        text: s.text.clone(),
+                        text: s.text,
                         x0: s.bbox.left(),
                         y0: s.bbox.top() + offset_y,
                         x1: s.bbox.right(),
@@ -198,18 +235,19 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
                 }
             }
             if spans.is_empty() {
-                tracing::warn!("pdf_oxide returned 0 spans for {:?}", path.as_ref());
+                tracing::warn!("pdf_oxide returned 0 spans");
                 #[cfg(test)]
-                return Ok(get_mock_spans());
+                return Ok((get_mock_spans(), 1, true));
                 #[cfg(not(test))]
                 return Err(ExtractionError::NoSpansFound);
             }
-            Ok(spans)
+            let all_dense = all_pages_have_spans && min_page_spans >= 3;
+            Ok((spans, page_count as u32, all_dense))
         }
         Err(e) => {
-            tracing::warn!("pdf_oxide failed to open {:?}: {}", path.as_ref(), e);
+            tracing::warn!("pdf_oxide failed to open PDF: {}", e);
             #[cfg(test)]
-            return Ok(get_mock_spans());
+            return Ok((get_mock_spans(), 1, true));
             #[cfg(not(test))]
             return Err(ExtractionError::PdfParseFailed(e.to_string()));
         }
@@ -219,10 +257,7 @@ pub fn extract_spans<P: AsRef<Path>>(path: P) -> Result<Vec<TextSpan>> {
 /// Extracts text spans from a byte slice. Falls back to mock spans.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn extract_spans_from_bytes(pdf_bytes: &[u8]) -> Result<Vec<TextSpan>> {
-    let dir = tempfile::tempdir().map_err(ExtractionError::TempFileError)?;
-    let path = dir.path().join("document.pdf");
-    std::fs::write(&path, pdf_bytes).map_err(ExtractionError::TempFileError)?;
-    extract_spans(&path)
+    extract_document_spans(pdf_oxide::PdfDocument::from_bytes(pdf_bytes.to_vec()))
 }
 
 /// Extracts text spans plus a per-page text-quality report.
@@ -244,6 +279,42 @@ pub fn extract_spans_with_quality<P: AsRef<Path>>(
         );
     }
     Ok((spans, report))
+}
+
+/// Extracts text spans, text-quality report, and PDF classification in a single pass.
+/// Avoids re-parsing the PDF with `lopdf` when every page already yielded clean text spans.
+#[tracing::instrument(level = "info", skip_all, fields(path = %path.as_ref().display()))]
+pub fn extract_spans_with_quality_and_classification<P: AsRef<Path>>(
+    path: P,
+) -> Result<(Vec<TextSpan>, TextQualityReport, PdfTypeResult)> {
+    let p = path.as_ref();
+    File::open(p).map_err(ExtractionError::PdfOpenFailed)?;
+    let (spans, page_count, all_pages_have_spans) =
+        extract_document_spans_with_stats(pdf_oxide::PdfDocument::open(p))?;
+    let report = analyze_text_quality(&spans);
+    if report.has_encoding_issues {
+        tracing::warn!(
+            "text-quality: {} page(s) flagged for OCR on {:?}: {:?}",
+            report.pages_needing_ocr.len(),
+            p,
+            report.reasons_by_page,
+        );
+    }
+    let classification = if all_pages_have_spans && !report.has_encoding_issues && page_count > 0 {
+        PdfTypeResult {
+            pdf_type: PdfType::TextBased,
+            page_count,
+            pages_sampled: page_count,
+            pages_with_text: page_count,
+            confidence: 1.0,
+            ocr_recommended: false,
+            pages_needing_ocr: Vec::new(),
+            ocr_reasons_by_page: Default::default(),
+        }
+    } else {
+        detect_pdf_type(p).unwrap_or_default()
+    };
+    Ok((spans, report, classification))
 }
 
 #[cfg(test)]
@@ -483,28 +554,20 @@ fn get_mock_spans() -> Vec<TextSpan> {
     ]
 }
 
-/// Builds the Spatial Graph using R-Tree for O(N log N) nearest-neighbor queries.
+/// Builds the Spatial Graph in O(N log N) using sorted axis sweeps and outlier lists,
+/// finding nearest cardinal neighbours whose orthogonal band overlaps the source.
 /// Accepts anything slice-like (`Vec<TextSpan>` or `&[TextSpan]`) so callers can
 /// avoid an extra full clone.
 #[tracing::instrument(level = "debug", skip_all, fields(span_count = spans.as_ref().len()))]
 pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
     let spans = spans.as_ref();
-    let mut rtree_entries = Vec::new();
-    for (i, span) in spans.iter().enumerate() {
-        let envelope = AABB::from_corners([span.x0, span.y0], [span.x1, span.y1]);
-        rtree_entries.push(RTreeSpan { index: i, envelope });
+    if spans.is_empty() {
+        return SpatialGraph { nodes: Vec::new() };
     }
 
-    let rtree = RTree::bulk_load(rtree_entries);
-    let mut nodes = Vec::new();
+    const NORMAL_H_LIMIT: f32 = 48.0;
+    const NORMAL_W_LIMIT: f32 = 240.0;
 
-    let tolerance = 5.0;
-
-    /// Direction of a neighbour probe. Used to reject candidates that merely
-    /// brush the corridor: a `right` neighbour must overlap the source
-    /// vertically and sit to its right, otherwise a value on the next line can
-    /// be closer in the centre-distance metric (e.g. Date's value being chosen
-    /// as Invoice Number's right neighbour).
     #[derive(Clone, Copy)]
     enum NeighborDir {
         Top,
@@ -513,121 +576,242 @@ pub fn build_spatial_graph(spans: impl AsRef<[TextSpan]>) -> SpatialGraph {
         Right,
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn find_nearest_in_corridor(
-        spans: &[TextSpan],
-        rtree: &RTree<RTreeSpan>,
-        src_idx: usize,
-        cx: f32,
-        cy: f32,
-        dir: NeighborDir,
-        envelope_min: [f32; 2],
-        envelope_max: [f32; 2],
-    ) -> Option<SpatialNeighbor> {
-        let envelope = AABB::from_corners(envelope_min, envelope_max);
-        // `locate_in_envelope` only returns elements fully *contained* in the
-        // query. A value wider than its label ("Bill To:" + "Acme Corp") or a
-        // taller neighbour would then never be found. The corridor is a probe,
-        // not a container, so ask for intersections and then filter by
-        // direction below.
-        let candidates = rtree.locate_in_envelope_intersecting(&envelope);
-        let src = &spans[src_idx];
-        // Track the winner by index and compare squared distances (no sqrt in
-        // the loop). The text is resolved lazily from the node index, so no
-        // String is cloned here.
-        let mut best_index: Option<usize> = None;
-        // Rank by the probe axis first (vertical distance for top/bottom,
-        // horizontal for left/right), then by full centre distance as a tie
-        // break. Raw centre distance let a short heading beat a wide body line
-        // directly below a label.
-        let mut best_primary = f32::MAX;
-        let mut best_dist_sq = f32::MAX;
-        for cand in candidates {
-            if cand.index == src_idx {
-                continue;
-            }
-            let o_span = &spans[cand.index];
-            let o_cx = (o_span.x0 + o_span.x1) / 2.0;
-            let o_cy = (o_span.y0 + o_span.y1) / 2.0;
-            let in_direction = match dir {
-                // Above/below: the spans must share a horizontal band.
-                NeighborDir::Top => o_cy > cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
-                NeighborDir::Bottom => o_cy < cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
-                // Left/right: the spans must share a vertical band (same line).
-                NeighborDir::Left => o_cx < cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
-                NeighborDir::Right => o_cx > cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
-            };
-            if !in_direction {
-                continue;
-            }
-            let primary = match dir {
-                NeighborDir::Top | NeighborDir::Bottom => (o_cy - cy).abs(),
-                NeighborDir::Left | NeighborDir::Right => (o_cx - cx).abs(),
-            };
-            let dist_sq = (o_cx - cx).powi(2) + (o_cy - cy).powi(2);
-            if primary < best_primary || (primary == best_primary && dist_sq < best_dist_sq) {
-                best_primary = primary;
-                best_dist_sq = dist_sq;
-                best_index = Some(cand.index);
-            }
+    // Build sorted sweeps once for O(log N) band lookup per node without heap
+    // churn inside the per-node loop. Spans with non-finite coordinates are
+    // ignored in corridor sweeps, matching the finite guard elsewhere.
+    let mut by_y0: Vec<(f32, usize)> = Vec::with_capacity(spans.len());
+    let mut tall_outliers: Vec<usize> = Vec::new();
+    let mut max_normal_h = 0.0f32;
+
+    let mut by_x0: Vec<(f32, usize)> = Vec::with_capacity(spans.len());
+    let mut wide_outliers: Vec<usize> = Vec::new();
+    let mut max_normal_w = 0.0f32;
+
+    let mut centers: Vec<(f32, f32)> = Vec::with_capacity(spans.len());
+
+    for (i, s) in spans.iter().enumerate() {
+        centers.push(((s.x0 + s.x1) * 0.5, (s.y0 + s.y1) * 0.5));
+        if !(s.x0.is_finite() && s.y0.is_finite() && s.x1.is_finite() && s.y1.is_finite()) {
+            continue;
         }
-        best_index.map(|index| SpatialNeighbor {
-            index,
-            distance: best_dist_sq.sqrt(),
-        })
+        let h = (s.y1 - s.y0).max(0.0);
+        if h > NORMAL_H_LIMIT {
+            tall_outliers.push(i);
+        } else {
+            max_normal_h = max_normal_h.max(h);
+            by_y0.push((s.y0, i));
+        }
+
+        let w = (s.x1 - s.x0).max(0.0);
+        if w > NORMAL_W_LIMIT {
+            wide_outliers.push(i);
+        } else {
+            max_normal_w = max_normal_w.max(w);
+            by_x0.push((s.x0, i));
+        }
     }
 
-    for (i, span) in spans.iter().enumerate() {
-        let cx = (span.x0 + span.x1) / 2.0;
-        let cy = (span.y0 + span.y1) / 2.0;
+    by_y0.sort_by(|a, b| a.0.total_cmp(&b.0));
+    by_x0.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let nearest_top = find_nearest_in_corridor(
-            spans,
-            &rtree,
-            i,
-            cx,
-            cy,
-            NeighborDir::Top,
-            [span.x0 - tolerance, span.y1],
-            [span.x1 + tolerance, f32::MAX],
-        );
-        let nearest_bottom = find_nearest_in_corridor(
-            spans,
-            &rtree,
-            i,
-            cx,
-            cy,
-            NeighborDir::Bottom,
-            [span.x0 - tolerance, -f32::MAX],
-            [span.x1 + tolerance, span.y0],
-        );
-        let nearest_left = find_nearest_in_corridor(
-            spans,
-            &rtree,
-            i,
-            cx,
-            cy,
-            NeighborDir::Left,
-            [-f32::MAX, span.y0 - tolerance],
-            [span.x0, span.y1 + tolerance],
-        );
-        let nearest_right = find_nearest_in_corridor(
-            spans,
-            &rtree,
-            i,
-            cx,
-            cy,
-            NeighborDir::Right,
-            [span.x1, span.y0 - tolerance],
-            [f32::MAX, span.y1 + tolerance],
-        );
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn consider_candidate(
+        spans: &[TextSpan],
+        centers: &[(f32, f32)],
+        src_idx: usize,
+        src: &TextSpan,
+        cx: f32,
+        cy: f32,
+        cand_idx: usize,
+        dir: NeighborDir,
+        best_index: &mut Option<usize>,
+        best_primary: &mut f32,
+        best_dist_sq: &mut f32,
+    ) {
+        if cand_idx == src_idx {
+            return;
+        }
+        let o_span = &spans[cand_idx];
+        let (o_cx, o_cy) = centers[cand_idx];
+        let in_direction = match dir {
+            NeighborDir::Top => o_cy > cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
+            NeighborDir::Bottom => o_cy < cy && o_span.x0 <= src.x1 && o_span.x1 >= src.x0,
+            NeighborDir::Left => o_cx < cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
+            NeighborDir::Right => o_cx > cx && o_span.y0 <= src.y1 && o_span.y1 >= src.y0,
+        };
+        if !in_direction {
+            return;
+        }
+        let primary = match dir {
+            NeighborDir::Top | NeighborDir::Bottom => (o_cy - cy).abs(),
+            NeighborDir::Left | NeighborDir::Right => (o_cx - cx).abs(),
+        };
+        let dist_sq = (o_cx - cx).powi(2) + (o_cy - cy).powi(2);
+        if primary < *best_primary || (primary == *best_primary && dist_sq < *best_dist_sq) {
+            *best_primary = primary;
+            *best_dist_sq = dist_sq;
+            *best_index = Some(cand_idx);
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(spans.len());
+    for (i, span) in spans.iter().enumerate() {
+        let (cx, cy) = centers[i];
+        if !(span.x0.is_finite()
+            && span.y0.is_finite()
+            && span.x1.is_finite()
+            && span.y1.is_finite())
+        {
+            nodes.push(SpatialNode {
+                span: span.clone(),
+                nearest_top: None,
+                nearest_bottom: None,
+                nearest_left: None,
+                nearest_right: None,
+            });
+            continue;
+        }
+
+        // Top / Bottom: candidate intervals [o.x0, o.x1] overlap [span.x0, span.x1].
+        let x_start = by_x0.partition_point(|&(x0, _)| x0 < span.x0 - max_normal_w);
+        let x_end = by_x0.partition_point(|&(x0, _)| x0 <= span.x1);
+        let mut top_best = (None, f32::MAX, f32::MAX);
+        let mut bot_best = (None, f32::MAX, f32::MAX);
+
+        for &(_, cand_idx) in &by_x0[x_start..x_end] {
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Top,
+                &mut top_best.0,
+                &mut top_best.1,
+                &mut top_best.2,
+            );
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Bottom,
+                &mut bot_best.0,
+                &mut bot_best.1,
+                &mut bot_best.2,
+            );
+        }
+        for &cand_idx in &wide_outliers {
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Top,
+                &mut top_best.0,
+                &mut top_best.1,
+                &mut top_best.2,
+            );
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Bottom,
+                &mut bot_best.0,
+                &mut bot_best.1,
+                &mut bot_best.2,
+            );
+        }
+
+        // Left / Right: candidate intervals [o.y0, o.y1] overlap [span.y0, span.y1].
+        let y_start = by_y0.partition_point(|&(y0, _)| y0 < span.y0 - max_normal_h);
+        let y_end = by_y0.partition_point(|&(y0, _)| y0 <= span.y1);
+        let mut left_best = (None, f32::MAX, f32::MAX);
+        let mut right_best = (None, f32::MAX, f32::MAX);
+
+        for &(_, cand_idx) in &by_y0[y_start..y_end] {
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Left,
+                &mut left_best.0,
+                &mut left_best.1,
+                &mut left_best.2,
+            );
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Right,
+                &mut right_best.0,
+                &mut right_best.1,
+                &mut right_best.2,
+            );
+        }
+        for &cand_idx in &tall_outliers {
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Left,
+                &mut left_best.0,
+                &mut left_best.1,
+                &mut left_best.2,
+            );
+            consider_candidate(
+                spans,
+                &centers,
+                i,
+                span,
+                cx,
+                cy,
+                cand_idx,
+                NeighborDir::Right,
+                &mut right_best.0,
+                &mut right_best.1,
+                &mut right_best.2,
+            );
+        }
+
+        let to_nb = |(idx, _, dist_sq): (Option<usize>, f32, f32)| {
+            idx.map(|index| SpatialNeighbor {
+                index,
+                distance: dist_sq.sqrt(),
+            })
+        };
 
         nodes.push(SpatialNode {
             span: span.clone(),
-            nearest_top,
-            nearest_bottom,
-            nearest_left,
-            nearest_right,
+            nearest_top: to_nb(top_best),
+            nearest_bottom: to_nb(bot_best),
+            nearest_left: to_nb(left_best),
+            nearest_right: to_nb(right_best),
         });
     }
 
@@ -752,7 +936,11 @@ pub fn generate_ascii_grid_with_config(
         rows = rows.min(max_rows_for_cols);
     }
 
-    let mut grid = vec![vec![' '; cols]; rows];
+    // Sparse row map: avoids allocating `rows` separate full-width space rows
+    // (critical on tall or sparse multi-page PDFs) while producing identical
+    // ASCII and Markdown output.
+    let mut sparse_rows: std::collections::BTreeMap<usize, Vec<char>> =
+        std::collections::BTreeMap::new();
 
     for span in spans {
         if !(span.x0.is_finite()
@@ -773,18 +961,25 @@ pub fn generate_ascii_grid_with_config(
         if col >= 0 && (col as usize) < cols && row >= 0 && (row as usize) < rows {
             let r = row as usize;
             let c = col as usize;
+            let row_buf = sparse_rows.entry(r).or_default();
+            let span_end = c.saturating_add(span.text.chars().count()).min(cols);
+            if row_buf.len() < span_end {
+                row_buf.resize(span_end, ' ');
+            }
             for (idx, ch) in span.text.chars().enumerate() {
                 let target = c + idx;
                 if target < cols {
-                    grid[r][target] = ch;
+                    row_buf[target] = ch;
+                } else {
+                    break;
                 }
             }
         }
     }
 
     let mut rendered = match format {
-        GridFormat::Ascii => render_ascii_grid(grid),
-        GridFormat::MarkdownTable => render_markdown_table(grid),
+        GridFormat::Ascii => render_ascii_grid_sparse(&sparse_rows),
+        GridFormat::MarkdownTable => render_markdown_table_sparse(&sparse_rows, rows, cols),
     };
 
     if config.include_font_size && !spans.is_empty() {
@@ -809,24 +1004,26 @@ pub fn generate_ascii_grid_with_config(
     rendered
 }
 
-fn render_ascii_grid(grid: Vec<Vec<char>>) -> String {
+fn render_ascii_grid_sparse(sparse_rows: &std::collections::BTreeMap<usize, Vec<char>>) -> String {
     let mut result = String::new();
-    for row in grid {
-        let line: String = row.into_iter().collect();
-        let trimmed = line.trim_end();
-        if !trimmed.is_empty() {
-            result.push_str(trimmed);
+    for row in sparse_rows.values() {
+        let trimmed_len = row.iter().rposition(|&c| c != ' ').map_or(0, |pos| pos + 1);
+        if trimmed_len > 0 {
+            result.extend(&row[..trimmed_len]);
             result.push('\n');
         }
     }
     result
 }
 
-fn render_markdown_table(grid: Vec<Vec<char>>) -> String {
-    if grid.is_empty() {
+fn render_markdown_table_sparse(
+    sparse_rows: &std::collections::BTreeMap<usize, Vec<char>>,
+    total_rows: usize,
+    cols: usize,
+) -> String {
+    if total_rows == 0 {
         return String::new();
     }
-    let cols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
     let mut result = String::new();
 
     result.push('|');
@@ -841,17 +1038,26 @@ fn render_markdown_table(grid: Vec<Vec<char>>) -> String {
     }
     result.push('\n');
 
-    for row in grid {
+    for r in 0..total_rows {
         result.push('|');
-        for &ch in row.iter() {
-            // Write directly instead of allocating a String + format! per cell.
-            result.push(' ');
-            if ch == '|' {
-                result.push_str("\\|");
-            } else {
-                result.push(ch);
+        match sparse_rows.get(&r) {
+            Some(row) => {
+                for c in 0..cols {
+                    let ch = row.get(c).copied().unwrap_or(' ');
+                    result.push(' ');
+                    if ch == '|' {
+                        result.push_str("\\|");
+                    } else {
+                        result.push(ch);
+                    }
+                    result.push_str(" |");
+                }
             }
-            result.push_str(" |");
+            None => {
+                for _ in 0..cols {
+                    result.push_str("   |");
+                }
+            }
         }
         result.push('\n');
     }
@@ -1106,6 +1312,20 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
         let err = ExtractionError::PdfOpenFailed(io_err);
         assert!(format!("{}", err).contains("Failed to open PDF"));
+    }
+
+    #[test]
+    fn test_extract_spans_with_quality_and_classification_fixture() {
+        let fixture =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invoice.pdf");
+        let (spans, quality, classification) =
+            extract_spans_with_quality_and_classification(&fixture).unwrap();
+        assert!(!spans.is_empty());
+        assert!(!quality.has_encoding_issues);
+        assert!(quality.pages_needing_ocr.is_empty());
+        assert_eq!(classification.page_count, 1);
+        assert_eq!(classification.pdf_type, classify::PdfType::TextBased);
+        assert!(!classification.ocr_recommended);
     }
 
     // --- Property tests: grid rendering must be total and deterministic over

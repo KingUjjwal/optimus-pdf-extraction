@@ -80,6 +80,7 @@ wasmtime = { version = "49.0", default-features = false, features = [
     "anyhow",
     "cranelift",
     "parallel-compilation",
+    "pooling-allocator",
     "runtime",
     "std",
 ] }

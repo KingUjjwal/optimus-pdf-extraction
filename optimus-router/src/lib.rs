@@ -111,13 +111,25 @@ impl AnchorDetector {
 
 /// Identifies if a given text span acts as a potential static layout anchor.
 /// Flags elements ending in colons, entirely uppercase letters, or matching common keywords.
-#[tracing::instrument(skip_all)]
+#[inline]
 pub fn is_potential_anchor(text: &str) -> bool {
     detect_anchor(default_detector(), text)
 }
 
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// Detects anchors using a custom detector configuration.
-#[tracing::instrument(skip_all)]
 pub fn detect_anchor(detector: &AnchorDetector, text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -129,12 +141,39 @@ pub fn detect_anchor(detector: &AnchorDetector, text: &str) -> bool {
         return true;
     }
 
-    // 2. Entirely uppercase (e.g. "INVOICE") - must not contain digits to exclude dynamic codes
-    let has_letters = trimmed.chars().any(|c| c.is_alphabetic());
-    let all_upper = trimmed
-        .chars()
-        .all(|c| !c.is_alphabetic() || c.is_uppercase());
-    let has_digits = trimmed.chars().any(|c| c.is_numeric());
+    // 2. Entirely uppercase (e.g. "INVOICE") - must not contain digits to exclude dynamic codes.
+    // Fused single pass over bytes (ASCII fast path) or chars.
+    let (has_letters, all_upper, has_digits) = if trimmed.is_ascii() {
+        let mut letters = false;
+        let mut upper = true;
+        let mut digits = false;
+        for &b in trimmed.as_bytes() {
+            if b.is_ascii_alphabetic() {
+                letters = true;
+                if b.is_ascii_lowercase() {
+                    upper = false;
+                }
+            } else if b.is_ascii_digit() {
+                digits = true;
+            }
+        }
+        (letters, upper, digits)
+    } else {
+        let mut letters = false;
+        let mut upper = true;
+        let mut digits = false;
+        for c in trimmed.chars() {
+            if c.is_alphabetic() {
+                letters = true;
+                if !c.is_uppercase() {
+                    upper = false;
+                }
+            } else if c.is_numeric() {
+                digits = true;
+            }
+        }
+        (letters, upper, digits)
+    };
     if has_letters && all_upper && !has_digits {
         return true;
     }
@@ -146,16 +185,30 @@ pub fn detect_anchor(detector: &AnchorDetector, text: &str) -> bool {
         }
     }
 
-    // 4. Common headers (word-boundary case-insensitive check). Uses the
-    // detector's precomputed lowercase keywords to avoid per-call allocation.
-    let lower = trimmed.to_lowercase();
+    // 4. Common headers (word-boundary case-insensitive check). Uses ASCII
+    // case-insensitive comparison without allocating when both sides are ASCII.
+    let mut lower_buf: Option<String> = None;
     for (full, words) in &detector.prepared_keywords {
-        if words.len() == 1 {
-            if lower.split_whitespace().any(|w| w == words[0]) {
+        if trimmed.is_ascii() && full.is_ascii() {
+            if words.len() == 1 {
+                if trimmed
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case(words[0].as_str()))
+                {
+                    return true;
+                }
+            } else if contains_ignore_ascii_case(trimmed, full.as_str()) {
                 return true;
             }
-        } else if lower.contains(full.as_str()) {
-            return true;
+        } else {
+            let lower = lower_buf.get_or_insert_with(|| trimmed.to_lowercase());
+            if words.len() == 1 {
+                if lower.split_whitespace().any(|w| w == words[0]) {
+                    return true;
+                }
+            } else if lower.contains(full.as_str()) {
+                return true;
+            }
         }
     }
 
@@ -243,31 +296,56 @@ fn distances_from_anchors(anchors: &[Anchor]) -> Vec<(f32, f32)> {
     distances
 }
 
+/// Extracts top `MAX_ANCHORS` anchors in reading order without allocating/sorting
+/// every anchor across the entire document.
+fn extract_top_anchors(spans: &[TextSpan], detector: &AnchorDetector, page: usize) -> Vec<Anchor> {
+    let mut top: Vec<(f32, f32, usize)> = Vec::with_capacity(MAX_ANCHORS + 1);
+    for (idx, s) in spans.iter().enumerate() {
+        if !detect_anchor(detector, &s.text) {
+            continue;
+        }
+        let x = (s.x0 + s.x1) / 2.0;
+        let y = (s.y0 + s.y1) / 2.0;
+        let cmp_key = |a: &(f32, f32, usize), b: &(f32, f32, usize)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| spans[a.2].text.cmp(&spans[b.2].text))
+        };
+        let cand = (x, y, idx);
+        let pos = top
+            .binary_search_by(|item| cmp_key(item, &cand))
+            .unwrap_or_else(|e| e);
+        if pos < MAX_ANCHORS {
+            top.insert(pos, cand);
+            if top.len() > MAX_ANCHORS {
+                top.pop();
+            }
+        }
+    }
+    top.into_iter()
+        .map(|(x, y, idx)| Anchor {
+            text: spans[idx].text.clone(),
+            x,
+            y,
+            page,
+        })
+        .collect()
+}
+
 /// Computes the relative distance vector (dx, dy) between top N anchors.
 /// This is the layout-invariant fingerprint used by calculate_layout_id.
 #[tracing::instrument(skip_all)]
 pub fn compute_anchor_distances(spans: &[TextSpan]) -> Vec<(f32, f32)> {
-    let anchors = extract_anchors(spans);
-    let top_anchors = if anchors.len() > MAX_ANCHORS {
-        &anchors[..MAX_ANCHORS]
-    } else {
-        &anchors[..]
-    };
-    distances_from_anchors(top_anchors)
+    let top_anchors = extract_top_anchors(spans, default_detector(), 0);
+    distances_from_anchors(&top_anchors)
 }
 
 /// Generates a cryptographic BLAKE3 Layout_ID hash representing the document layout.
 /// Computes the invariant relative distance (dx, dy) vector between the top N static anchors.
 #[tracing::instrument(level = "debug", skip_all, fields(span_count = spans.len()))]
 pub fn calculate_layout_id(spans: &[TextSpan]) -> String {
-    // Extract anchors exactly once; the distance vector is derived from these
-    // (previously this function extracted anchors three times).
-    let anchors = extract_anchors(spans);
-    let top_anchors = if anchors.len() > MAX_ANCHORS {
-        &anchors[..MAX_ANCHORS]
-    } else {
-        &anchors[..]
-    };
+    let top_anchors = extract_top_anchors(spans, default_detector(), 0);
 
     if top_anchors.len() < 2 {
         // No layout fingerprint is possible with fewer than two anchors.
@@ -290,11 +368,19 @@ pub fn calculate_layout_id(spans: &[TextSpan]) -> String {
         return hasher.finalize().to_hex().to_string();
     }
 
-    let distances = distances_from_anchors(top_anchors);
     let mut hasher = blake3::Hasher::new();
-    for (dx, dy) in &distances {
-        let vector_str = format!("{:.2},{:.2};", dx, dy);
-        hasher.update(vector_str.as_bytes());
+    let mut buf = [0u8; 64];
+    for i in 0..top_anchors.len() - 1 {
+        let dx = top_anchors[i + 1].x - top_anchors[i].x;
+        let dy = top_anchors[i + 1].y - top_anchors[i].y;
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        if write!(cursor, "{:.2},{:.2};", dx, dy).is_ok() {
+            let written = cursor.position() as usize;
+            hasher.update(&buf[..written]);
+        } else {
+            let vector_str = format!("{:.2},{:.2};", dx, dy);
+            hasher.update(vector_str.as_bytes());
+        }
     }
 
     hasher.finalize().to_hex().to_string()

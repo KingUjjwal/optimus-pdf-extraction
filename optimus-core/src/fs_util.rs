@@ -59,7 +59,11 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: Duration) {
     };
     let now = SystemTime::now();
     for entry in entries.filter_map(|entry| entry.ok()) {
-        if !entry.file_name().to_string_lossy().starts_with(".tmp") {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp"))
+        {
             continue;
         }
         // `DirEntry::file_type` does not follow symlinks, so this also skips a

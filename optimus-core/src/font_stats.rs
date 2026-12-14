@@ -20,20 +20,27 @@ pub struct FontStats {
 /// Count font sizes across spans. Sizes below 9pt (footnotes, folios) are
 /// excluded so captions don't skew the base.
 pub fn calculate_font_stats(spans: &[TextSpan]) -> FontStats {
-    let mut size_counts: HashMap<i32, usize> = HashMap::new();
+    // Documents rarely have >16 distinct font sizes; a small flat bucket list
+    // avoids SipHash overhead and per-entry heap nodes.
+    let mut buckets: Vec<(i32, usize)> = Vec::with_capacity(16);
+    let mut total_spans = 0usize;
     for s in spans {
         if s.font_size >= 9.0 {
             let key = (s.font_size * 10.0) as i32;
-            *size_counts.entry(key).or_insert(0) += 1;
+            total_spans += 1;
+            if let Some((_, count)) = buckets.iter_mut().find(|(k, _)| *k == key) {
+                *count += 1;
+            } else {
+                buckets.push((key, 1));
+            }
         }
     }
-    let total_spans: usize = size_counts.values().sum();
-    // Break ties by preferring the smaller font size for deterministic output.
-    let most_common_size = size_counts
+    let most_common_size = buckets
         .iter()
         .max_by(|(a, ca), (b, cb)| ca.cmp(cb).then_with(|| b.cmp(a)))
         .map(|(k, _)| *k as f32 / 10.0)
         .unwrap_or(12.0);
+    let size_counts: HashMap<i32, usize> = buckets.into_iter().collect();
     FontStats {
         most_common_size,
         size_counts,
@@ -58,44 +65,58 @@ pub fn font_size_rarity(font_size: f32, stats: &FontStats) -> f32 {
 /// clears the 1.2x ratio gate, bold lines modestly above body size become
 /// the tiers so same-size bold headings still get structure.
 pub fn compute_heading_tiers(spans: &[TextSpan], base_size: f32) -> Vec<f32> {
-    let mut sizes: Vec<f32> = spans
-        .iter()
-        .filter(|s| s.font_size / base_size >= 1.2)
-        .filter(|s| {
-            let t = s.text.trim();
-            !t.is_empty() && t.chars().any(|c| c.is_alphabetic())
-        })
-        .map(|s| s.font_size)
-        .collect();
-    sizes.sort_by(|a, b| b.total_cmp(a));
+    // Single pass: collect distinct candidate sizes directly instead of
+    // cloning and sorting every span's font_size.
+    let mut large_sizes: Vec<f32> = Vec::with_capacity(16);
+    let mut bold_sizes: Vec<f32> = Vec::with_capacity(16);
 
-    let mut tiers: Vec<f32> = Vec::new();
-    for size in sizes {
-        if !tiers.iter().any(|&t| (t - size).abs() < 0.5) {
-            tiers.push(size);
+    for s in spans {
+        let ratio = s.font_size / base_size;
+        if ratio < 1.05 {
+            continue;
+        }
+        let is_large = ratio >= 1.2;
+        let is_bold_modest = !is_large && s.is_bold;
+        if !is_large && !is_bold_modest {
+            continue;
+        }
+        let t = s.text.trim();
+        if t.is_empty() || !t.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
+        let target = if is_large {
+            &mut large_sizes
+        } else {
+            &mut bold_sizes
+        };
+        if !target
+            .iter()
+            .any(|&existing| existing.to_bits() == s.font_size.to_bits())
+        {
+            target.push(s.font_size);
         }
     }
 
-    if tiers.is_empty() {
-        let mut bold_sizes: Vec<f32> = spans
-            .iter()
-            .filter(|s| {
-                let t = s.text.trim();
-                !t.is_empty() && t.chars().any(|c| c.is_alphabetic())
-            })
-            .filter(|s| s.is_bold && s.font_size / base_size >= 1.05)
-            .map(|s| s.font_size)
-            .collect();
-        bold_sizes.sort_by(|a, b| b.total_cmp(a));
-        for size in bold_sizes {
+    let cluster = |mut sizes: Vec<f32>| -> Vec<f32> {
+        sizes.sort_by(|a, b| b.total_cmp(a));
+        let mut tiers: Vec<f32> = Vec::with_capacity(4);
+        for size in sizes {
             if !tiers.iter().any(|&t| (t - size).abs() < 0.5) {
                 tiers.push(size);
+                if tiers.len() == 4 {
+                    break;
+                }
             }
         }
-    }
+        tiers
+    };
 
-    tiers.truncate(4);
-    tiers
+    let tiers = cluster(large_sizes);
+    if !tiers.is_empty() {
+        tiers
+    } else {
+        cluster(bold_sizes)
+    }
 }
 
 /// True when a span is likely structural (a label or heading) rather than

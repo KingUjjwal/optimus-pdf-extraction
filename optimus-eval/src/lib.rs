@@ -1,12 +1,13 @@
 //! Deterministic quality evaluation for the Optimus extraction pipeline.
 //!
 //! Runs the offline (no-LLM) path over a scored corpus and reports field-F1
-//! (schema field keys vs ground truth) and key-value precision/recall. Kept
-//! dependency-light by design — only `serde_json` beyond the workspace crates.
+//! (schema field keys vs ground truth) and key-value precision/recall. The
+//! optional extraction pass checks exact values and measures cache reuse.
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path, time::Instant};
 
 /// Hand-authored expectations for one document.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -16,6 +17,16 @@ pub struct GroundTruth {
     /// Optional expected key-value pairs (label -> value substrings).
     #[serde(default)]
     pub kv: Vec<(String, String)>,
+    /// Exact output values for independently labeled fields. Arrays compare
+    /// recursively and in order. Unlabeled fields are outside this score.
+    #[serde(default)]
+    pub values: BTreeMap<String, serde_json::Value>,
+    /// Optional sibling holdout PDF sharing this layout with changed values.
+    #[serde(default)]
+    pub holdout_pdf: Option<String>,
+    /// Expected extracted values on `holdout_pdf` when reusing the cached module.
+    #[serde(default)]
+    pub holdout_values: BTreeMap<String, serde_json::Value>,
 }
 
 /// Evaluation result for one document.
@@ -41,7 +52,16 @@ fn schema_for_spans(spans: &[optimus_core::TextSpan]) -> String {
 }
 
 /// Run the offline pipeline on one PDF and score it against ground truth.
+#[tracing::instrument(skip_all, fields(pdf = %pdf_path.display()))]
 pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
+    let (gt, spans) = read_fixture(pdf_path, gt_path)?;
+    Ok(score_detectors(pdf_path, &gt, &spans))
+}
+
+fn read_fixture(
+    pdf_path: &Path,
+    gt_path: &Path,
+) -> Result<(GroundTruth, Vec<optimus_core::TextSpan>)> {
     let gt_str = std::fs::read_to_string(gt_path)
         .with_context(|| format!("read ground truth {:?}", gt_path))?;
     let gt: GroundTruth = serde_json::from_str(&gt_str)
@@ -49,12 +69,23 @@ pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
 
     let spans = optimus_core::extract_spans(pdf_path)
         .with_context(|| format!("extract spans from {:?}", pdf_path))?;
-    let schema = schema_for_spans(&spans);
+    Ok((gt, spans))
+}
+
+fn score_detectors(
+    pdf_path: &Path,
+    gt: &GroundTruth,
+    spans: &[optimus_core::TextSpan],
+) -> CaseResult {
+    let schema = schema_for_spans(spans);
 
     let predicted: std::collections::HashSet<String> =
         serde_json::from_str::<serde_json::Value>(&schema)
             .ok()
-            .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+            .and_then(|v| {
+                v.as_object()
+                    .map(|o| o.keys().map(|k| k.to_lowercase()).collect())
+            })
             .unwrap_or_default();
     let expected: std::collections::HashSet<String> =
         gt.fields.iter().map(|f| f.to_lowercase()).collect();
@@ -77,7 +108,7 @@ pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
     };
 
     // Key-value precision/recall over the deterministic KV detector.
-    let kv = optimus_agent::detect_key_value_pairs(&spans);
+    let kv = optimus_agent::detect_key_value_pairs(spans);
     let mut kv_precision = 0.0;
     let mut kv_recall = 0.0;
     if !gt.kv.is_empty() {
@@ -98,7 +129,7 @@ pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
         };
     }
 
-    Ok(CaseResult {
+    CaseResult {
         name: pdf_path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -110,13 +141,31 @@ pub fn evaluate_fixture(pdf_path: &Path, gt_path: &Path) -> Result<CaseResult> {
         kv_precision,
         kv_recall,
         schema,
-    })
+    }
 }
 
 /// Evaluate every `*.pdf` in `fixtures_dir` that has a sibling
 /// `*.ground_truth.json`.
+#[tracing::instrument(skip_all)]
 pub fn evaluate_corpus(fixtures_dir: &Path) -> Result<Vec<CaseResult>> {
-    let mut results = Vec::new();
+    let mut results: Vec<CaseResult> = fixture_pairs(fixtures_dir)?
+        .into_par_iter()
+        .map(|(pdf, truth)| evaluate_fixture(&pdf, &truth))
+        .collect::<Result<Vec<_>>>()?;
+    results.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(results)
+}
+
+fn ground_truth_path_for(pdf_path: &Path) -> std::path::PathBuf {
+    let stem = pdf_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    pdf_path.with_file_name(format!("{stem}.ground_truth.json"))
+}
+
+fn fixture_pairs(fixtures_dir: &Path) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+    let mut pairs = Vec::new();
     for entry in std::fs::read_dir(fixtures_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -127,20 +176,161 @@ pub fn evaluate_corpus(fixtures_dir: &Path) -> Result<Vec<CaseResult>> {
         {
             continue;
         }
-        let stem = path.with_extension("");
-        let gt_path = stem.with_extension("ground_truth.json");
+        let gt_path = ground_truth_path_for(&path);
         if !gt_path.exists() {
             continue;
         }
-        match evaluate_fixture(&path, &gt_path) {
-            Ok(r) => results.push(r),
-            Err(e) => {
-                eprintln!("SKIP {:?}: {}", path, e);
+        pairs.push((path, gt_path));
+    }
+    pairs.sort_unstable();
+    Ok(pairs)
+}
+
+/// Evaluate exact values through the offline production extraction path.
+/// Each fixture gets its own cold artifact cache, followed by 100 warm runs
+/// and optional holdout reuse checks on a second PDF with changed values.
+#[tracing::instrument(skip_all)]
+pub fn evaluate_extraction(fixtures_dir: &Path) -> Result<()> {
+    let host = optimus_runtime::WasmHost::new();
+    let mut scored = 0;
+    let mut failed = 0;
+    println!(
+        "case                   labels  tier-1  ingest ms    cold ms   warm p50   warm p95   warm p99"
+    );
+    for (pdf, truth) in fixture_pairs(fixtures_dir)? {
+        let file = pdf.file_name().unwrap_or_default().to_string_lossy();
+        let start = Instant::now();
+        let (gt, spans) = read_fixture(&pdf, &truth)?;
+        let ingest_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if gt.values.is_empty() {
+            continue;
+        }
+        scored += 1;
+        let cache = tempfile::tempdir()?;
+        let start = Instant::now();
+        let (cold, _, layout, hit) =
+            optimus_runtime::extract_from_spans(&host, &spans, cache.path())
+                .with_context(|| format!("cold extraction for {file}"))?;
+        let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+        anyhow::ensure!(!hit, "unexpected cold cache hit for {file}");
+        // Verify exact Tier-1 plan parity against raw WASM output when a plan
+        // was published for this layout. Extraction stays on WASM otherwise.
+        let wasm = std::fs::read(cache.path().join(format!("{layout}.wasm")))
+            .with_context(|| format!("read compiled module for {file}"))?;
+        let raw_output = {
+            let graph = optimus_core::build_spatial_graph(&spans);
+            let flat_graph = optimus_agent::serialize_flat_graph(&graph);
+            host.execute_extraction(&layout, &wasm, &flat_graph)?
+        };
+        let (raw_record, _) = optimus_runtime::parse_extracted_with_confidence(&raw_output)?;
+        anyhow::ensure!(
+            raw_record.fields == cold.fields,
+            "cold extraction for {file} diverged from raw WASM output"
+        );
+        let plan = optimus_agent::load_verified_plan(
+            &layout,
+            cache.path(),
+            &optimus_agent::read_bound_manifest(&layout, cache.path(), &wasm)?.schema,
+            &wasm,
+        );
+        if let Some(ref plan) = plan {
+            let graph = optimus_core::build_spatial_graph(&spans);
+            let expected =
+                serde_json::Value::Object(raw_record.fields.clone().into_iter().collect());
+            anyhow::ensure!(
+                plan.parity_matches(&graph, &expected),
+                "Tier-1 plan parity mismatch on seed {file}"
+            );
+        }
+        let tier1_label = if plan.is_some() { "plan" } else { "wasm" };
+        // Include a disk-cache hit after discarding the previously loaded module.
+        host.invalidate(&layout);
+        let (reopened, _, _, hit) =
+            optimus_runtime::extract_from_spans(&host, &spans, cache.path())?;
+        anyhow::ensure!(
+            hit && reopened.fields == cold.fields,
+            "disk cache mismatch for {file}"
+        );
+        let mut warm = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let start = Instant::now();
+            let (record, _, _, hit) =
+                optimus_runtime::extract_from_spans(&host, &spans, cache.path())?;
+            warm.push(start.elapsed().as_secs_f64() * 1000.0);
+            anyhow::ensure!(
+                hit && record.fields == cold.fields,
+                "warm cache mismatch for {file}"
+            );
+        }
+        warm.sort_by(f64::total_cmp);
+        println!(
+            "{file:<20} {:>8} {:>7} {ingest_ms:>11.3} {cold_ms:>10.3} {:>10.3} {:>10.3} {:>10.3}",
+            gt.values.len(),
+            tier1_label,
+            warm[49],
+            warm[94],
+            warm[98]
+        );
+        for (key, expected) in &gt.values {
+            let actual = cold.fields.get(key);
+            if actual != Some(expected) {
+                failed += 1;
+                eprintln!("{file}: {key}: expected {expected}, got {actual:?}");
+            }
+        }
+        if let Some(holdout_name) = &gt.holdout_pdf {
+            anyhow::ensure!(
+                !gt.holdout_values.is_empty(),
+                "holdout {holdout_name} has no labeled extraction values"
+            );
+            let holdout_path = fixtures_dir.join(holdout_name);
+            let holdout_spans = optimus_core::extract_spans(&holdout_path)
+                .with_context(|| format!("extract holdout spans from {:?}", holdout_path))?;
+            let h_start = Instant::now();
+            let (holdout_record, _, holdout_layout, holdout_hit) =
+                optimus_runtime::extract_from_spans(&host, &holdout_spans, cache.path())
+                    .with_context(|| format!("holdout extraction for {holdout_name}"))?;
+            let holdout_ms = h_start.elapsed().as_secs_f64() * 1000.0;
+            anyhow::ensure!(
+                holdout_hit && holdout_layout == layout,
+                "holdout {holdout_name} did not reuse cached layout {layout} (got {holdout_layout}, hit={holdout_hit})"
+            );
+            if let Some(ref plan) = plan {
+                let holdout_graph = optimus_core::build_spatial_graph(&holdout_spans);
+                let raw_holdout_out = host.execute_extraction(
+                    &layout,
+                    &wasm,
+                    &optimus_agent::serialize_flat_graph(&holdout_graph),
+                )?;
+                let (raw_holdout, _) =
+                    optimus_runtime::parse_extracted_with_confidence(&raw_holdout_out)?;
+                anyhow::ensure!(
+                    raw_holdout.fields == holdout_record.fields,
+                    "holdout {holdout_name} diverged from raw WASM output"
+                );
+                let expected =
+                    serde_json::Value::Object(raw_holdout.fields.clone().into_iter().collect());
+                anyhow::ensure!(
+                    plan.parity_matches(&holdout_graph, &expected),
+                    "Tier-1 plan parity mismatch on holdout {holdout_name}"
+                );
+            }
+            println!(
+                "  └─ holdout {holdout_name:<15} {:>4} labels   cached=true  tier-1={tier1_label}  extract={holdout_ms:.3} ms",
+                gt.holdout_values.len()
+            );
+            for (key, expected) in &gt.holdout_values {
+                let actual = holdout_record.fields.get(key);
+                if actual != Some(expected) {
+                    failed += 1;
+                    eprintln!("holdout {holdout_name}: {key}: expected {expected}, got {actual:?}");
+                }
             }
         }
     }
-    results.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(results)
+    anyhow::ensure!(scored > 0, "no fixtures with labeled extraction values");
+    anyhow::ensure!(failed == 0, "{failed} extraction values mismatched");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -194,6 +384,14 @@ mod tests {
             Some(&serde_json::Value::String("array".into())),
             "schema should contain the deterministic transactions array: {}",
             schema
+        );
+    }
+
+    #[test]
+    fn ground_truth_path_preserves_dots_in_stem() {
+        assert_eq!(
+            ground_truth_path_for(Path::new("/tmp/v1.2.pdf")),
+            Path::new("/tmp/v1.2.ground_truth.json")
         );
     }
 }

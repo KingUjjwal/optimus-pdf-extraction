@@ -20,3 +20,4 @@ optimus-core = { workspace = true }
 optimus-router = { workspace = true }
 optimus-agent = { workspace = true }
 optimus-runtime = { workspace = true }
+rayon = { workspace = true }

@@ -3,23 +3,27 @@ use std::path::Path;
 
 #[tracing::instrument(level = "info", skip_all, fields(path = %path.display()))]
 pub fn extract_single(path: &Path, cache: &Path, format: &str) -> Result<()> {
-    let spans = optimus_core::extract_spans(path)?;
     let host = optimus_runtime::WasmHost::new();
+    extract_with_host(path, cache, format, &host)
+}
+
+fn extract_with_host(
+    path: &Path,
+    cache: &Path,
+    format: &str,
+    host: &optimus_runtime::WasmHost,
+) -> Result<()> {
+    let spans = optimus_core::extract_spans(path)?;
     let (record, layout_id, _was_cached) = {
         let (record, _confidence, layout_id, was_cached) =
-            optimus_runtime::extract_from_spans(&host, &spans, cache)?;
+            optimus_runtime::extract_from_spans(host, &spans, cache)?;
         (record, layout_id, was_cached)
     };
     eprintln!("Layout ID: {}", optimus_agent::display_id(&layout_id));
 
     match format.to_lowercase().as_str() {
         "arrow" => {
-            // Sorted field order keeps the Arrow schema stable across runs;
-            // `HashMap` iteration order is randomized per process.
-            let mut field_names: Vec<&str> = record.fields.keys().map(|k| k.as_str()).collect();
-            field_names.sort_unstable();
-            let record_value = serde_json::to_value(&record.fields)?;
-            let batch = optimus_runtime::build_dynamic_arrow_batch(&[record_value], &field_names)?;
+            let batch = optimus_runtime::build_typed_arrow_record_batch(&[record])?;
 
             let mut writer =
                 arrow_ipc::writer::FileWriter::try_new(std::io::stdout(), &batch.schema())?;
@@ -78,7 +82,7 @@ pub fn batch_extract(input: &Path, output: &Path, cache: &Path) -> Result<()> {
     // Union every field across all records (sorted). Deriving the schema from
     // `records[0]` alone silently dropped fields that appear only in later,
     // differently-shaped documents.
-    let batch = optimus_runtime::build_arrow_record_batch(&summary.records)?;
+    let batch = optimus_runtime::build_typed_arrow_record_batch(&summary.records)?;
 
     let out_file = fs::File::create(output)?;
     let mut writer = arrow_ipc::writer::FileWriter::try_new(out_file, &batch.schema())?;
@@ -273,26 +277,32 @@ fn resolve_layout_id(layout_id: &str, cache: &Path) -> Result<String> {
 fn read_layout_artifacts(
     cache: &Path,
     layout_id: &str,
-) -> Result<(Option<String>, Option<String>)> {
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let artifact_dir = cache.join(layout_id);
     let manifest = std::fs::read_to_string(artifact_dir.join("manifest.json")).ok();
     let source = std::fs::read_to_string(artifact_dir.join("source.rs")).ok();
-    if manifest.is_none() && source.is_none() {
+    let plan = std::fs::read_to_string(artifact_dir.join("plan.json")).ok();
+    if manifest.is_none() && source.is_none() && plan.is_none() {
         anyhow::bail!("no cached artifacts found for layout {}", layout_id);
     }
-    Ok((manifest, source))
+    Ok((manifest, source, plan))
 }
 
 #[tracing::instrument(level = "info", skip_all, fields(layout_id = %layout_id))]
 pub fn cache_inspect(layout_id: &str, cache: &Path) -> Result<()> {
     let resolved_id = resolve_layout_id(layout_id, cache)?;
-    let (manifest, source) = read_layout_artifacts(cache, &resolved_id)?;
+    let (manifest, source, plan) = read_layout_artifacts(cache, &resolved_id)?;
 
     println!("Layout ID: {}", resolved_id);
     println!("=== manifest.json ===");
     match manifest {
         Some(text) => println!("{}", text.trim_end()),
         None => println!("(missing)"),
+    }
+    println!("=== plan.json ===");
+    match plan {
+        Some(text) => println!("{}", text.trim_end()),
+        None => println!("(none — extraction uses the WASM executable)"),
     }
     println!("=== source.rs ===");
     match source {
@@ -365,16 +375,17 @@ pub fn generate_grid(path: &Path, format: &str) -> Result<()> {
 /// bytes. A torn pair (module and manifest written at different times, e.g. a
 /// failed recompile) must be recompiled, not reported as cached.
 fn cached_module_is_current(layout_id: &str, cache: &Path) -> bool {
-    if !optimus_router::is_layout_cached(layout_id, cache)
-        || !optimus_agent::manifest_cache_current(layout_id, cache)
-    {
+    if !optimus_router::is_valid_layout_id(layout_id) {
         return false;
     }
     // Read the module once; only the binding check consumes these bytes
     // (compilation is the sole writer, so there is no copy to hold on to).
     let wasm_path = cache.join(format!("{}.wasm", layout_id));
     match std::fs::read(&wasm_path) {
-        Ok(bytes) => optimus_agent::manifest_wasm_matches(layout_id, cache, &bytes),
+        Ok(bytes) if bytes.starts_with(b"\0asm\x01\0\0\0") => {
+            optimus_agent::read_bound_manifest(layout_id, cache, &bytes).is_ok()
+        }
+        Ok(_) => false,
         Err(_) => false,
     }
 }
@@ -469,6 +480,7 @@ pub fn status(cache: &Path) -> Result<()> {
         let artifact_dir = cache.join(&id);
         let manifest_exists = artifact_dir.join("manifest.json").is_file();
         let source_exists = artifact_dir.join("source.rs").is_file();
+        let plan_exists = artifact_dir.join("plan.json").is_file();
         let (model, version) = match load_layout_manifest(cache, &id) {
             Some(m) => (m.model, format!("v{}", m.cache_version)),
             None => ("-".to_string(), "?".to_string()),
@@ -483,12 +495,13 @@ pub fn status(cache: &Path) -> Result<()> {
             "yes"
         };
         println!(
-            "  - {}: {} bytes | model={} | cache={} | manifest={} | source={}",
+            "  - {}: {} bytes | model={} | cache={} | manifest={} | plan={} | source={}",
             optimus_agent::display_id(&id),
             size,
             model,
             version,
             manifest_label,
+            if plan_exists { "tier-1" } else { "no" },
             if source_exists { "yes" } else { "no" },
         );
     }
@@ -515,7 +528,7 @@ pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
     }
 
     let host = optimus_runtime::WasmHost::new();
-    let mut wasm_modules = std::collections::HashMap::new();
+    let mut bench_graphs = std::collections::HashMap::new();
 
     for id in &layouts {
         let wasm_path = cache.join(format!("{}.wasm", id));
@@ -527,19 +540,22 @@ pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
                     eprintln!("  SKIP {}: cached module does not match its manifest", id);
                     continue;
                 }
-                let _ = host.precompile(id, &bytes);
+                if let Err(e) = host.precompile(id, &bytes) {
+                    eprintln!("  SKIP {}: precompile failed: {}", id, e);
+                    continue;
+                }
                 let flat_graph = benchmark_flat_graph(cache, id);
-                wasm_modules.insert(id.clone(), (bytes, flat_graph));
+                bench_graphs.insert(id.clone(), flat_graph);
             }
             Err(e) => eprintln!("  SKIP {}: cannot read wasm: {}", id, e),
         }
     }
-    if wasm_modules.is_empty() {
+    if bench_graphs.is_empty() {
         return Err(anyhow::anyhow!(
             "No readable .wasm modules in cache. Run ingest/compile first."
         ));
     }
-    let bench_layouts: Vec<&String> = wasm_modules.keys().collect();
+    let bench_layouts: Vec<&String> = bench_graphs.keys().collect();
 
     eprintln!(
         "Benchmarking {} iterations across {} layouts...",
@@ -553,10 +569,10 @@ pub fn benchmark(count: usize, cache: &Path) -> Result<()> {
     for i in 0..count {
         let idx = i % bench_layouts.len();
         let layout_id: &str = bench_layouts[idx];
-        let (bytes, flat_graph) = &wasm_modules[layout_id];
+        let flat_graph = &bench_graphs[layout_id];
 
         let iter_start = Instant::now();
-        match host.execute_extraction(layout_id, bytes, flat_graph) {
+        match host.execute_cached(layout_id, flat_graph) {
             Ok(_) => latencies.push(iter_start.elapsed().as_micros()),
             Err(_) => failures += 1,
         }
@@ -616,15 +632,56 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
 
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(dir, RecursiveMode::Recursive)?;
+    let host = std::sync::Arc::new(optimus_runtime::WasmHost::new());
 
-    // A single file copy commonly emits both `Create` and `Access(Close)`, and
-    // some editors emit several events. Process each path once per session so we
-    // don't extract (and recompile) the same PDF multiple times.
-    let mut processed: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
+    // Bounded session history keyed by (path, len, modified) prevents unbounded
+    // growth while allowing modified files to re-extract. Debounce `Create`
+    // events without sleeping on the notify loop.
+    const MAX_TRACKED_PATHS: usize = 10_000;
+    const CREATE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+    let mut processed: std::collections::HashMap<
+        std::path::PathBuf,
+        (u64, Option<std::time::SystemTime>),
+    > = std::collections::HashMap::new();
+    let mut processed_order: std::collections::VecDeque<std::path::PathBuf> =
+        std::collections::VecDeque::new();
+    let mut pending_create: std::collections::HashMap<std::path::PathBuf, std::time::Instant> =
+        std::collections::HashMap::new();
+
+    let file_sig = |path: &Path| -> Option<(u64, Option<std::time::SystemTime>)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    };
+
+    let mut process_pdf = |path: &Path| {
+        let Some(sig) = file_sig(path) else {
+            return;
+        };
+        if processed.get(path) == Some(&sig) {
+            return;
+        }
+        println!("New PDF detected: {}", path.display());
+        match extract_with_host(path, cache, "json", &host) {
+            Ok(_) => {
+                println!("Successfully extracted {}", path.display());
+                if !processed.contains_key(path) {
+                    if processed_order.len() >= MAX_TRACKED_PATHS {
+                        if let Some(evict) = processed_order.pop_front() {
+                            processed.remove(&evict);
+                        }
+                    }
+                    processed_order.push_back(path.to_path_buf());
+                }
+                processed.insert(path.to_path_buf(), sig);
+            }
+            Err(e) => {
+                eprintln!("Failed to extract {}: {}", path.display(), e);
+            }
+        }
+    };
 
     while running.load(std::sync::atomic::Ordering::SeqCst) {
-        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(res) => match res {
                 Ok(Event {
                     kind: EventKind::Access(AccessKind::Close(_)),
@@ -632,16 +689,9 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                     ..
                 }) => {
                     for path in paths {
-                        if is_pdf_path(&path) && processed.insert(path.clone()) {
-                            println!("New PDF detected: {}", path.display());
-                            match extract_single(&path, cache, "json") {
-                                Ok(_) => println!("Successfully extracted {}", path.display()),
-                                Err(e) => {
-                                    eprintln!("Failed to extract {}: {}", path.display(), e);
-                                    // Allow a later event for this path to retry.
-                                    processed.remove(&path);
-                                }
-                            }
+                        if is_pdf_path(&path) {
+                            pending_create.remove(&path);
+                            process_pdf(&path);
                         }
                     }
                 }
@@ -650,18 +700,10 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                     paths,
                     ..
                 }) => {
+                    let ready_at = std::time::Instant::now() + CREATE_DEBOUNCE;
                     for path in paths {
-                        if is_pdf_path(&path) && processed.insert(path.clone()) {
-                            std::thread::sleep(std::time::Duration::from_millis(500));
-                            println!("New PDF detected: {}", path.display());
-                            match extract_single(&path, cache, "json") {
-                                Ok(_) => println!("Successfully extracted {}", path.display()),
-                                Err(e) => {
-                                    eprintln!("Failed to extract {}: {}", path.display(), e);
-                                    // Allow a later event for this path to retry.
-                                    processed.remove(&path);
-                                }
-                            }
+                        if is_pdf_path(&path) {
+                            pending_create.entry(path).or_insert(ready_at);
                         }
                     }
                 }
@@ -669,8 +711,21 @@ pub fn watch(dir: &Path, cache: &Path) -> Result<()> {
                     tracing::trace!("Unhandled notify event: {:?}", res);
                 }
             },
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if !pending_create.is_empty() {
+            let now = std::time::Instant::now();
+            let due: Vec<std::path::PathBuf> = pending_create
+                .iter()
+                .filter(|&(_, at)| *at <= now)
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in due {
+                pending_create.remove(&path);
+                process_pdf(&path);
+            }
         }
     }
 

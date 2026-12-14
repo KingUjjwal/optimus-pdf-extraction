@@ -1,8 +1,30 @@
 {
-  "fields": ["invoice_number", "date", "total", "bill_to"],
+  "fields": ["invoice_number", "date", "total", "bill_to", "line_items"],
+  "values": {
+    "invoice_number": "INV-2026-001",
+    "date": "2026-05-23",
+    "total": "$500.50",
+    "bill_to": "Acme Corp",
+    "line_items": [
+      {"narration": "Cloud Database Hosting", "quantity": "1", "unit_price": "$500.00", "amount": "$500.00"},
+      {"narration": "Serverless Compute", "quantity": "10", "unit_price": "$0.05", "amount": "$0.50"}
+    ]
+  },
+  "holdout_pdf": "invoice_holdout.pdf",
+  "holdout_values": {
+    "invoice_number": "INV-2026-999",
+    "date": "2026-11-15",
+    "total": "$1240.00",
+    "bill_to": "Globex Industries",
+    "line_items": [
+      {"narration": "Managed Postgres Cluster", "quantity": "2", "unit_price": "$600.00", "amount": "$1200.00"},
+      {"narration": "Edge Bandwidth Tier", "quantity": "40", "unit_price": "$1.00", "amount": "$40.00"}
+    ]
+  },
   "kv": [
     ["Invoice Number", "INV-2026-001"],
     ["Date", "2026-05-23"],
+    ["Bill To", "Acme Corp"],
     ["Total", "$500.50"]
   ]
 }
