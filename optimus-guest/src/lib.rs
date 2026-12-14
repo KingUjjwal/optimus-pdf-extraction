@@ -368,10 +368,61 @@ pub fn emit_json_typed_with_confidence(
     finish_length_prefixed(json.into_bytes())
 }
 
-/// First exact-text match for a column header. Unlike `find_*`, resolution is
-/// unambiguous by design (headers appear exactly once per table).
+fn normalize_header_text(s: &str) -> String {
+    // Lowercase, drop parenthetical unit annotations like "(INR)" and collapse
+    // whitespace so LLM-synthesized labels ("Cost Value (INR)") match the
+    // physical span ("Cost Value").
+    let mut out = String::with_capacity(s.len());
+    let mut in_parens = false;
+    let mut last_space = true;
+    for ch in s.trim().chars() {
+        if ch == '(' {
+            in_parens = true;
+            continue;
+        }
+        if ch == ')' {
+            in_parens = false;
+            continue;
+        }
+        if in_parens {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+        last_space = false;
+    }
+    out.trim().to_string()
+}
+
+/// Resolves a column header: exact match first, then normalized (case,
+/// whitespace, parenthetical units), then a token-prefix match against merged
+/// multi-column header spans such as `"Price                     Unit"`.
 pub fn find_header<'a>(graph: &'a [FlatGraphLine], label: &str) -> Option<&'a FlatGraphLine> {
-    graph.iter().find(|l| l.text == label)
+    if let Some(exact) = graph.iter().find(|l| l.text == label) {
+        return Some(exact);
+    }
+    let target = normalize_header_text(label);
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(norm) = graph
+        .iter()
+        .find(|l| normalize_header_text(&l.text) == target)
+    {
+        return Some(norm);
+    }
+    graph.iter().find(|l| {
+        let cand = normalize_header_text(&l.text);
+        cand.starts_with(&target) && cand.as_bytes().get(target.len()) == Some(&b' ')
+    })
 }
 
 /// Groups lines strictly below `above_y` into rows by y-center band tolerance.
@@ -494,24 +545,51 @@ fn is_table_footer(text: &str) -> bool {
 /// and renders each with [`row_to_object`].
 ///
 /// This is the deterministic helper generated code should use for line-item /
-/// product tables (no date cells to anchor on). Missing headers are skipped,
-/// keeping `columns`/`headers` aligned; an empty result means no header matched.
+/// product tables (no date cells to anchor on). Every requested output key is
+/// present on every emitted row: columns whose header cannot be resolved get
+/// `"Unknown"` (so schema validation still sees the approved key contract), and
+/// an empty result means no header matched at all.
 pub fn table_rows_below(
     graph: &[FlatGraphLine],
     columns: &[(&str, &str)],
     y_tol: f32,
 ) -> Vec<Vec<(String, String)>> {
-    let mut headers: Vec<&FlatGraphLine> = Vec::new();
-    let mut cols: Vec<(&str, &str)> = Vec::new();
-    for (label, key) in columns {
-        if let Some(header) = find_header(graph, label) {
-            headers.push(header);
-            cols.push((*label, *key));
-        }
-    }
-    let Some(top_y) = headers.iter().map(|h| h.y0).reduce(f32::max) else {
+    let cols: Vec<(&str, &str)> = columns.to_vec();
+    let headers: Vec<Option<&FlatGraphLine>> = columns
+        .iter()
+        .map(|(label, _)| find_header(graph, label))
+        .collect();
+    let Some(top_y) = headers
+        .iter()
+        .filter_map(|h| h.as_ref().map(|h| h.y0))
+        .reduce(f32::max)
+    else {
         return Vec::new();
     };
+
+    // Transaction tables with an explicit Date column are anchored on
+    // date-like cells so unrelated statement prose/footer lines between
+    // tables never become rows. Fall back to the contiguous-rows path when
+    // the date column uses a format the date heuristics do not recognize.
+    let has_date_column = cols
+        .iter()
+        .any(|(label, _)| normalize_header_text(label) == "date");
+    if has_date_column {
+        let mut dated_rows = Vec::new();
+        for row in find_transaction_rows(graph, y_tol) {
+            let obj = row_to_object_with_headers(&row, &cols, &headers);
+            if obj
+                .iter()
+                .any(|(_, v)| v != "Unknown" && !v.trim().is_empty())
+            {
+                dated_rows.push(obj);
+            }
+        }
+        if !dated_rows.is_empty() {
+            return dated_rows;
+        }
+    }
+
     let mut out = Vec::new();
     for row in rows_below(graph, top_y, y_tol) {
         // Stop at a summary row ("Total:", "Subtotal", ...) so it is not
@@ -524,7 +602,7 @@ pub fn table_rows_below(
         if is_table_footer(leftmost) {
             break;
         }
-        let obj = row_to_object(&row, &cols, &headers);
+        let obj = row_to_object_with_headers(&row, &cols, &headers);
         // Skip repeated page-continuation header rows (`Date | Description | Amount`)
         // whose cells duplicate the table's own header labels.
         let header_matches = obj
@@ -547,17 +625,17 @@ pub fn table_rows_below(
     out
 }
 
-/// Renders a row object for the given column (label, key) pairs using `cell_for_header`.
-pub fn row_to_object(
+fn row_to_object_with_headers(
     row: &[&FlatGraphLine],
     columns: &[(&str, &str)],
-    headers: &[&FlatGraphLine],
+    headers: &[Option<&FlatGraphLine>],
 ) -> Vec<(String, String)> {
     // Assign each physical cell to at most one column, globally by nearest
     // x-center distance. Greedy per-column assignment let an early column steal
     // a cell that belonged to a much closer later column ("Total:" + amount).
     let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
     for (ci, header) in headers.iter().enumerate() {
+        let Some(header) = header else { continue };
         let header_cx = (header.x0 + header.x1) / 2.0;
         for (ri, cell) in row.iter().enumerate() {
             let cx = (cell.x0 + cell.x1) / 2.0;
@@ -589,6 +667,16 @@ pub fn row_to_object(
             )
         })
         .collect()
+}
+
+/// Renders a row object for the given column (label, key) pairs using `cell_for_header`.
+pub fn row_to_object(
+    row: &[&FlatGraphLine],
+    columns: &[(&str, &str)],
+    headers: &[&FlatGraphLine],
+) -> Vec<(String, String)> {
+    let opt_headers: Vec<Option<&FlatGraphLine>> = headers.iter().map(|h| Some(*h)).collect();
+    row_to_object_with_headers(row, columns, &opt_headers)
 }
 
 /// True when a cell looks like a transaction date. Accepts `DD-MMM-YYYY` plus
@@ -836,6 +924,66 @@ mod tests {
         let graph = parse_flat_graph(input);
         assert!(find_header(&graph, "Date").is_some());
         assert!(find_header(&graph, "Missing").is_none());
+    }
+
+    #[test]
+    fn test_find_header_tolerates_units_and_merged_prefix() {
+        let input = "Cost Value|None|None|None|None|278.0|586.0|330.0|598.0\n\
+                     Price                     Unit|None|None|None|None|470.0|501.0|530.0|513.0\n";
+        let graph = parse_flat_graph(input);
+        assert_eq!(
+            find_header(&graph, "cost value (INR)").map(|h| h.text.as_str()),
+            Some("Cost Value")
+        );
+        assert_eq!(
+            find_header(&graph, "Price (INR)").map(|h| h.text.as_str()),
+            Some("Price                     Unit")
+        );
+    }
+
+    #[test]
+    fn test_table_rows_below_keeps_all_schema_keys_when_header_missing() {
+        let input = "Cost Value (INR)|None|None|None|None|278.0|586.0|330.0|598.0\n\
+                     Cost Value|None|None|None|None|278.0|586.0|330.0|598.0\n\
+                     Mutual Fund|None|None|None|None|95.0|581.0|160.0|593.0\n\
+                     Tata Mutual Fund|None|None|None|None|28.9|564.0|150.0|576.0\n\
+                     96,000.00|None|None|None|None|278.0|564.0|340.0|576.0\n";
+        let graph = parse_flat_graph(input);
+        let cols = [
+            ("Cost Value (INR)", "cost_value"),
+            ("Market Value (INR)", "market_value"),
+            ("Mutual Fund", "mutual_fund"),
+        ];
+        let rows = table_rows_below(&graph, &cols, 2.0);
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row.len(), cols.len());
+            for (_, key) in cols {
+                assert!(row.iter().any(|(k, _)| k == key), "missing key {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_table_rows_below_date_column_skips_non_date_prose() {
+        let input = "Date|None|None|None|None|20.0|500.0|50.0|510.0\n\
+                     Description|None|None|None|None|100.0|500.0|170.0|510.0\n\
+                     Notes:|None|None|None|None|20.0|520.0|60.0|530.0\n\
+                     Some unrelated statement prose|None|None|None|None|20.0|490.0|120.0|500.0\n\
+                     01-Jan-2026|None|None|None|None|20.0|460.0|70.0|470.0\n\
+                     Opening Deposit|None|None|None|None|100.0|460.0|180.0|470.0\n\
+                     15-Feb-2026|None|None|None|None|20.0|440.0|70.0|450.0\n\
+                     Fee|None|None|None|None|100.0|440.0|130.0|450.0\n";
+        let graph = parse_flat_graph(input);
+        let rows = table_rows_below(
+            &graph,
+            &[("Date", "date"), ("Description", "description")],
+            3.0,
+        );
+        assert_eq!(rows.len(), 2, "only date-anchored rows expected: {rows:?}");
+        assert_eq!(rows[0][0], ("date".into(), "01-Jan-2026".into()));
+        assert_eq!(rows[0][1], ("description".into(), "Opening Deposit".into()));
+        assert_eq!(rows[1][0], ("date".into(), "15-Feb-2026".into()));
     }
 
     #[test]

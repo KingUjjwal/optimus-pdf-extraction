@@ -31,7 +31,7 @@ edition = "2021"
 # MSRV floor: wasmtime 49 requires 1.96. Every member opts in with
 # `rust-version.workspace = true` so clippy's `msrv` lint and Cargo's resolver
 # see it. `rust-toolchain.toml` tracks stable, not this floor.
-rust-version = "1.96"
+rust-version = "1.97"
 
 [workspace.dependencies]
 # Internal crates
@@ -76,7 +76,7 @@ toml = "0.8"
 # `wasmtime::Error` into `anyhow::Error` via `?`. `wat`, `component-model`,
 # `gc*`, `cache`, `debug*`, `profiling`, `threads` and `stack-switching` are
 # unused and each pulls tens of crates.
-wasmtime = { version = "49.0", default-features = false, features = [
+wasmtime = { version = "50.0.4", default-features = false, features = [
     "anyhow",
     "cranelift",
     "parallel-compilation",

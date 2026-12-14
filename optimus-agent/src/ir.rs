@@ -262,6 +262,71 @@ fn looks_like_label(s: &str) -> bool {
     t.ends_with(':') && t.len() > 1 && t[..t.len() - 1].chars().any(|c| c.is_alphabetic())
 }
 
+fn normalize_header_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_parens = false;
+    let mut last_space = true;
+    for ch in s.trim().chars() {
+        if ch == '(' {
+            in_parens = true;
+            continue;
+        }
+        if ch == ')' {
+            in_parens = false;
+            continue;
+        }
+        if in_parens {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+        last_space = false;
+    }
+    out.trim().to_string()
+}
+
+fn strip_date_sep(s: &str) -> &str {
+    match s.as_bytes().first() {
+        Some(b'-') | Some(b'/') | Some(b'.') | Some(b' ') => &s[1..],
+        _ => s,
+    }
+}
+
+fn looks_like_date(s: &str) -> bool {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 2 && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let rest = strip_date_sep(&s[i..]);
+    let Some(month) = rest.get(..3) else {
+        return false;
+    };
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    if month.len() != 3 || !MONTHS.iter().any(|m| m.eq_ignore_ascii_case(month)) {
+        return false;
+    }
+    let Some(rest) = rest.get(3..) else {
+        return false;
+    };
+    let rest = strip_date_sep(rest);
+    rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_table_footer(text: &str) -> bool {
     let t = text
         .trim()
@@ -362,18 +427,87 @@ impl<'a> GraphIndex<'a> {
         None
     }
 
-    fn extract_table(&self, columns: &[(String, String)], y_tol: f32) -> serde_json::Value {
-        let mut headers: Vec<&SpatialNode> = Vec::new();
-        let mut cols: Vec<(&str, &str)> = Vec::new();
-        for (label, key) in columns {
-            if let Some(h) = self.nodes.iter().find(|n| n.span.text == label.as_str()) {
-                headers.push(h);
-                cols.push((label.as_str(), key.as_str()));
-            }
+    fn find_header(&self, label: &str) -> Option<&'a SpatialNode> {
+        if let Some(exact) = self.nodes.iter().find(|n| n.span.text == label) {
+            return Some(exact);
         }
-        let Some(top_y) = headers.iter().map(|h| h.span.y0).reduce(f32::max) else {
+        let target = normalize_header_text(label);
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(norm) = self
+            .nodes
+            .iter()
+            .find(|n| normalize_header_text(&n.span.text) == target)
+        {
+            return Some(norm);
+        }
+        self.nodes.iter().find(|n| {
+            let cand = normalize_header_text(&n.span.text);
+            cand.starts_with(&target) && cand.as_bytes().get(target.len()) == Some(&b' ')
+        })
+    }
+
+    fn extract_table(&self, columns: &[(String, String)], y_tol: f32) -> serde_json::Value {
+        let cols: Vec<(&str, &str)> = columns
+            .iter()
+            .map(|(label, key)| (label.as_str(), key.as_str()))
+            .collect();
+        let headers: Vec<Option<&SpatialNode>> = columns
+            .iter()
+            .map(|(label, _)| self.find_header(label))
+            .collect();
+        let Some(top_y) = headers
+            .iter()
+            .filter_map(|h| h.as_ref().map(|h| h.span.y0))
+            .reduce(f32::max)
+        else {
             return serde_json::Value::Array(Vec::new());
         };
+
+        let has_date_column = cols
+            .iter()
+            .any(|(label, _)| normalize_header_text(label) == "date");
+        if has_date_column {
+            let mut bands: Vec<f32> = Vec::new();
+            let mut rows: Vec<Vec<&SpatialNode>> = Vec::new();
+            for n in self.nodes {
+                if !looks_like_date(&n.span.text) {
+                    continue;
+                }
+                if bands.iter().any(|b| (n.span.y0 - b).abs() <= y_tol) {
+                    continue;
+                }
+                bands.push(n.span.y0);
+                rows.push(
+                    self.nodes
+                        .iter()
+                        .filter(|o| (o.span.y0 - n.span.y0).abs() <= y_tol)
+                        .collect(),
+                );
+            }
+            rows.sort_by(|a, b| {
+                b.first()
+                    .map(|n| n.span.y0)
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.first().map(|n| n.span.y0).unwrap_or(0.0))
+            });
+            let dated: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| serde_json::Value::Object(assign_row_to_columns(row, &cols, &headers)))
+                .filter(|obj| {
+                    obj.as_object().is_some_and(|m| {
+                        m.values().any(|v| {
+                            v.as_str()
+                                .is_some_and(|s| s != "Unknown" && !s.trim().is_empty())
+                        })
+                    })
+                })
+                .collect();
+            if !dated.is_empty() {
+                return serde_json::Value::Array(dated);
+            }
+        }
 
         let mut below: Vec<&SpatialNode> =
             self.nodes.iter().filter(|n| n.span.y0 < top_y).collect();
@@ -425,10 +559,11 @@ impl<'a> GraphIndex<'a> {
 fn assign_row_to_columns(
     row: &[&SpatialNode],
     columns: &[(&str, &str)],
-    headers: &[&SpatialNode],
+    headers: &[Option<&SpatialNode>],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
     for (ci, header) in headers.iter().enumerate() {
+        let Some(header) = header else { continue };
         let h_cx = (header.span.x0 + header.span.x1) / 2.0;
         for (ri, cell) in row.iter().enumerate() {
             let cx = (cell.span.x0 + cell.span.x1) / 2.0;

@@ -280,16 +280,47 @@ impl LlmCallHistory {
     }
 }
 
-fn classify_llm_error(err: &anyhow::Error) -> LlmErrorKind {
-    let msg = err.to_string().to_lowercase();
+/// Hard upper bound for one logical LLM call (including provider-side
+/// retries). Large prompts on reasoning models can otherwise hang the compile
+/// loop for many minutes; the outermost timeout guarantees the UI gets control
+/// back and callers can fall back or report a repair failure.
+pub fn llm_call_timeout(call_type: LlmCallType) -> std::time::Duration {
+    let secs = match call_type {
+        LlmCallType::SchemaDiscovery => 120,
+        LlmCallType::CodeGeneration => 60,
+        LlmCallType::CompilationFix | LlmCallType::ExtractionFix => 45,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+fn format_error_chain(err: &anyhow::Error) -> String {
+    let mut out = err.to_string();
+    for cause in err.chain().skip(1) {
+        let cause = cause.to_string();
+        if !cause.is_empty() && !out.contains(&cause) {
+            out.push_str(": ");
+            out.push_str(&cause);
+        }
+    }
+    out
+}
+
+fn classify_llm_error(err: &anyhow::Error, message: &str) -> LlmErrorKind {
+    let msg = message.to_lowercase();
+    if err
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|req| req.is_timeout())
+        || msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("timedout")
+    {
+        return LlmErrorKind::Timeout;
+    }
     if msg.contains("401") || msg.contains("unauthorized") || msg.contains("auth") {
         return LlmErrorKind::Auth;
     }
     if msg.contains("429") || msg.contains("rate limit") || msg.contains("too many requests") {
         return LlmErrorKind::RateLimit;
-    }
-    if msg.contains("timeout") || msg.contains("timed out") || msg.contains("timedout") {
-        return LlmErrorKind::Timeout;
     }
     if msg.contains("expected value")
         || msg.contains("invalid type")
@@ -298,7 +329,7 @@ fn classify_llm_error(err: &anyhow::Error) -> LlmErrorKind {
     {
         return LlmErrorKind::ParseError;
     }
-    LlmErrorKind::Other(err.to_string())
+    LlmErrorKind::Other(message.to_string())
 }
 
 const RESPONSE_PREVIEW_MAX_CHARS: usize = 240;
@@ -348,10 +379,21 @@ pub async fn record_llm_call_with_temperature(
 ) -> Result<(String, TokenUsage)> {
     let temperature = temperature.and_then(crate::config::sanitize_temperature);
     let start = Instant::now();
-    let result = match temperature {
-        Some(t) => provider.complete_with_temperature(system, user, t).await,
-        None => provider.complete(system, user).await,
+    let timeout = llm_call_timeout(call_type);
+    let timed = match temperature {
+        Some(t) => {
+            tokio::time::timeout(timeout, provider.complete_with_temperature(system, user, t)).await
+        }
+        None => tokio::time::timeout(timeout, provider.complete(system, user)).await,
     };
+    let result = timed.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "LLM call timed out after {}s ({} on {})",
+            timeout.as_secs(),
+            call_type,
+            provider.model_name()
+        ))
+    });
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let record = match &result {
@@ -383,7 +425,8 @@ pub async fn record_llm_call_with_temperature(
             }
         }
         Err(e) => {
-            let error_kind = classify_llm_error(e);
+            let error_message = format_error_chain(e);
+            let error_kind = classify_llm_error(e, &error_message);
             let billed_usage = e
                 .downcast_ref::<crate::llm::LlmBilledError>()
                 .map(|b| b.usage.clone())
@@ -397,6 +440,7 @@ pub async fn record_llm_call_with_temperature(
                 llm.cost_cents = billed_usage.estimated_cost_cents,
                 llm.status = "error",
                 llm.error_kind = %error_kind,
+                llm.error = %error_message,
                 "LLM call failed",
             );
             LlmCallRecord {
@@ -409,7 +453,7 @@ pub async fn record_llm_call_with_temperature(
                 token_usage: billed_usage,
                 success: false,
                 error_kind: Some(error_kind),
-                error_message: Some(e.to_string()),
+                error_message: Some(error_message),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 temperature,
                 response_preview: None,

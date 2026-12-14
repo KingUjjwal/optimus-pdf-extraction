@@ -502,6 +502,9 @@ pub enum CompileProgressEvent {
         attempt: u32,
         code: String,
     },
+    /// Human-readable stage update while waiting on a slow external step
+    /// (e.g. an LLM request that may hit its per-call timeout).
+    Stage { detail: String },
 }
 
 #[derive(Debug, Clone)]
@@ -578,8 +581,11 @@ fn make_failure(
 /// served. v4 changed the multi-page coordinate space and `_confidence` JSON;
 /// v5 adds `table_rows_below` with footer/cell-assignment guards; v6 binds
 /// `manifest.json` to the exact `.wasm` bytes via `wasm_blake3`; v7 rejects
-/// label-like neighbours (trailing colon) as values in `find_label_value`.
-pub const CACHE_VERSION: u32 = 8;
+/// label-like neighbours (trailing colon) as values in `find_label_value`;
+/// v8 switches graph transport to binary `OPTG`; v9 tolerates normalized table
+/// headers (case/whitespace/parenthetical units/merged prefixes) and keeps
+/// every schema column key in emitted table rows.
+pub const CACHE_VERSION: u32 = 9;
 
 /// The `optimus-guest` stdlib source, embedded at agent-build time so the
 /// generated temp crate is fully self-contained. A `path = "../optimus-guest"`
@@ -1186,6 +1192,18 @@ async fn compile_extraction_logic_detailed_inner(
             let fix_start = Instant::now();
             let fix_prompt = templates::compilation_fix_user(&rust_code, &stderr);
             tracing::debug!("Compilation fix prompt ({} chars)", fix_prompt.len());
+            emit_progress(
+                progress_tx,
+                CompileProgressEvent::Stage {
+                    detail: format!(
+                        "Compilation failed - asking LLM for repair (attempt {compile_attempts}, timeout {}s).",
+                        crate::observability::llm_call_timeout(
+                            crate::observability::LlmCallType::CompilationFix
+                        )
+                        .as_secs()
+                    ),
+                },
+            );
             let (fixed_code, usage) = record_llm_call(
                 llm,
                 LlmCallType::CompilationFix,
@@ -1526,6 +1544,15 @@ async fn compile_extraction_logic_detailed_inner(
                     "extraction_fix",
                 )
             };
+            emit_progress(
+                progress_tx,
+                CompileProgressEvent::Stage {
+                    detail: format!(
+                        "Validation failed - asking LLM for {phase} repair (attempt {extraction_attempts}, timeout {}s).",
+                        crate::observability::llm_call_timeout(call_type).as_secs()
+                    ),
+                },
+            );
             let (fixed_code, usage) =
                 record_llm_call(llm, call_type, system, &fix_prompt, history, event_tx)
                     .await

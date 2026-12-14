@@ -304,6 +304,10 @@ impl OptimusApp {
                 });
                 self.log(format!("Applied LLM {phase} fix (attempt {attempt})"));
             }
+            CompileProgressEvent::Stage { detail } => {
+                self.live_compile_stage = Some(detail.clone());
+                self.log(detail);
+            }
         }
     }
 
@@ -1132,7 +1136,14 @@ impl OptimusApp {
         self.active_tab = 1;
         self.selected_compile_attempt = None;
         self.compiler_output_open = false;
-        self.live_compile_stage = Some("Generating Rust extractor…".into());
+        self.live_compile_stage = Some(if self.config.llm.provider_enabled {
+            format!(
+                "Generating Rust extractor via {} (falls back to offline template if the LLM times out)…",
+                self.config.llm.model
+            )
+        } else {
+            "Generating Rust extractor with the offline template…".into()
+        });
         self.status = "Compiling extraction module…".into();
         self.status_kind = StatusKind::Busy;
         self.live_compile_attempts.clear();

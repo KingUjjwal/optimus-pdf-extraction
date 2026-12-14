@@ -8,7 +8,7 @@ Optimus combines **O(N log N) sweep spatial graphs**, **invariant layout fingerp
 
 Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batch/automation. ~263 tests, 8 Rust crates, 60+ Make targets.
 
-> **Toolchain:** Rust ≥ 1.96 (workspace `rust-version`, inherited by every member; wasmtime 49 sets the floor), `wasm32-unknown-unknown` target. `rust-toolchain.toml` tracks stable.
+> **Toolchain:** Rust ≥ 1.97 (workspace `rust-version`, inherited by every member; wasmtime 50 sets the floor), `wasm32-unknown-unknown` target. `rust-toolchain.toml` tracks stable.
 
 ---
 
@@ -84,7 +84,7 @@ Desktop app powered by **GPUI Kit** (native Rust, GPU-accelerated). CLI for batc
 - Tier-1 declarative `ExtractionPlan` fast path: for supported schemas it is persisted only after exact JSON parity against WASM on the sample and mutated graph, bound to `wasm_blake3`; unsupported schemas stay on Rust→WASM
 - Artifact caching: `{cache_dir}/{layout_id}.wasm` plus `{cache_dir}/{layout_id}/` with `source.rs`, `manifest.json`, optional `plan.json`, `compile_attempts.json`, and coexist schema variants under `variants/`; same-layout compiles use cross-process locking and preserve the published artifact while a replacement builds
 - `TempArtifactGuard`: auto-cleanup on panic/error
-- Cache versioning (`CACHE_VERSION=8`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from; v8 uses the compact `OPTG` binary graph payload with text fallback
+- Cache versioning (`CACHE_VERSION=9`): stale entries flagged; the manifest carries `wasm_blake3` so a cached module is only reused when it matches the bytes it was compiled from; v8+ uses the compact `OPTG` binary graph payload with text fallback (v9 adds normalized header matching + full schema column keys in table rows)
 
 ### High-Throughput Extraction
 - Wasmtime JIT execution (Cranelift `OptLevel::Speed`) with pooling allocator and pre-instantiated module cache
